@@ -862,5 +862,106 @@ class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(schreibend[0]["payload"]["markdown"], "Text")
 
 
+class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCase):
+    """Zweiter Durchgang von publish_single_page: Bilder, Dateien, Sprungmarken."""
+    BUCH = {"id": 977, "slug": "testbuch"}
+    SEITE_A = {"id": 12, "name": "Seite A", "book_id": 977, "chapter_id": None}
+
+    def _quelle(self, inhalt: str, dateien: dict[str, bytes] | None = None) -> str:
+        """Schreibt seite.md samt Nachbardateien in ein Temp-Verzeichnis, gibt den Pfad zurück."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        verzeichnis = Path(tmp.name)
+        (verzeichnis / "seite.md").write_text(inhalt, encoding="utf-8")
+        for name, daten in (dateien or {}).items():
+            (verzeichnis / name).write_bytes(daten)
+        return str(verzeichnis / "seite.md")
+
+    def _veroeffentliche(self, pfad: str) -> dict:
+        """Ruft publish_single_page für Buch 977 auf; die Fortschrittsausgabe wird verworfen."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            return pub.publish_single_page("https://bs", {}, pfad, ("book", 977))
+
+    def _seitenzugriffe(self, fake: FakeBookStack) -> list[dict]:
+        """Alle schreibenden Aufrufe auf /api/pages…, in Reihenfolge."""
+        return [a for a in fake.schreibende() if a["path"].startswith("/api/pages")]
+
+    def _zweiter_put(self, fake: FakeBookStack, seite: int = 500) -> str:
+        """Prüft POST/PUT + genau ein weiteres PUT auf die Seite und gibt dessen Markdown zurück."""
+        zugriffe = self._seitenzugriffe(fake)
+        self.assertEqual([(a["method"], a["path"]) for a in zugriffe][1:],
+                         [("PUT", f"/api/pages/{seite}")])
+        return zugriffe[-1]["payload"]["markdown"]
+
+    def test_plain_page_needs_single_write(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle("# Seite A\n\nNur Text.\n"))
+        self.assertEqual(len(fake.schreibende()), 1)
+
+    def test_internal_anchor_triggers_one_put(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle("# Seite A\n\n## Überblick\n\n[hin](#überblick)\n"))
+        zugriffe = self._seitenzugriffe(fake)
+        self.assertEqual([(a["method"], a["path"]) for a in zugriffe],
+                         [("POST", "/api/pages"), ("PUT", "/api/pages/500")])
+        # Der erste Schreibzugriff trägt das Markdown unverändert, erst das PUT die Sprungmarke.
+        self.assertIn("[hin](#überblick)", zugriffe[0]["payload"]["markdown"])
+        self.assertIn("[hin](#bkmrk-%C3%9Cberblick)", zugriffe[1]["payload"]["markdown"])
+
+    def test_link_to_page_name_uses_page_slug(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle("# Seite A\n\n[oben](#seite-a)\n"))
+        self.assertIn("[oben](/books/testbuch/page/seite-a)", self._zweiter_put(fake))
+
+    def test_html_anchor_tags_are_stripped(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle('# Seite A\n\n<a id="x"></a>\n## Teil\n'))
+        self.assertNotIn("<a id=", self._zweiter_put(fake))
+
+    def test_local_image_uploaded_to_page(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle("# Seite A\n\n![B](bild.png)\n",
+                                           {"bild.png": PNG_1PX}))
+        uploads = [a for a in fake.schreibende() if a["path"] == "/api/image-gallery"]
+        self.assertEqual(len(uploads), 1)
+        # Das Bild gehört zur eben angelegten Seite und trägt die Bytes der Datei.
+        self.assertIn(b'name="uploaded_to"\r\n\r\n500\r\n', uploads[0]["payload"])
+        self.assertIn(PNG_1PX, uploads[0]["payload"])
+        markdown = self._zweiter_put(fake)
+        self.assertIn("![B](/uploads/images/gallery/neu.png)", markdown)
+        self.assertNotIn("bild.png)", markdown)
+
+    def test_existing_gallery_image_is_reused(self):
+        fake = self._fake(
+            books=[self.BUCH], pages=[self.SEITE_A],
+            gallery=[{"name": "bild.png", "uploaded_to": 12, "url": "/uploads/alt.png"}])
+        self._veroeffentliche(self._quelle("# Seite A\n\n![B](bild.png)\n",
+                                           {"bild.png": PNG_1PX}))
+        self.assertEqual([a for a in fake.schreibende() if a["path"] == "/api/image-gallery"], [])
+        self.assertIn("![B](/uploads/alt.png)", self._zweiter_put(fake, seite=12))
+
+    def test_linked_file_becomes_attachment(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle("# Seite A\n\n[Muster](muster.pdf)\n",
+                                           {"muster.pdf": b"%PDF-1.4 Muster"}))
+        uploads = [a for a in fake.schreibende() if a["path"] == "/api/attachments"]
+        self.assertEqual([a["method"] for a in uploads], ["POST"])
+        self.assertIn(b'name="uploaded_to"\r\n\r\n500\r\n', uploads[0]["payload"])
+        self.assertIn("[Muster](/attachments/31)", self._zweiter_put(fake))
+
+    def test_at_most_one_put_after_write(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle(
+            "# Seite A\n\n## Teil\n\n![B](bild.png)\n\n[Muster](muster.pdf)\n\n[hin](#teil)\n",
+            {"bild.png": PNG_1PX, "muster.pdf": b"%PDF-1.4 Muster"}))
+        self.assertEqual([(a["method"], a["path"]) for a in self._seitenzugriffe(fake)],
+                         [("POST", "/api/pages"), ("PUT", "/api/pages/500")])
+        # Das eine PUT enthält alle drei Umschreibungen zugleich.
+        markdown = self._zweiter_put(fake)
+        self.assertIn("![B](/uploads/images/gallery/neu.png)", markdown)
+        self.assertIn("[Muster](/attachments/31)", markdown)
+        self.assertIn("[hin](#bkmrk-teil)", markdown)
+
+
 if __name__ == "__main__":
     unittest.main()

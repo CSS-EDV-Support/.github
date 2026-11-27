@@ -1350,6 +1350,44 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
                                   book_id=book_id, chapter_id=chapter_id)
         print(f"    Created: {name} (ID {page['id']})")
 
+    # Zweiter Durchgang nach dem Muster von Step 5 in publish_to_bookstack, fuer genau
+    # eine Seite: Bilder und Dateien brauchen die Seiten-ID (uploaded_to), die es erst
+    # nach dem Schreiben gibt. Alle Umschreibungen laufen in einem Durchgang, damit
+    # hoechstens ein weiteres PUT noetig ist.
+    abschnitte = [{"title": name, "content": markdown}]
+    quellverzeichnis = Path(source_path).resolve().parent
+
+    bild_urls: dict[str, str] = {}
+    bilder = _collect_local_images(abschnitte, quellverzeichnis)
+    if bilder:
+        vorhandene = get_gallery_images(base_url, headers)
+        for src, eintrag in bilder.items():
+            bild_urls[src] = upsert_gallery_image(
+                base_url, headers, page["id"], eintrag["name"],
+                eintrag["bytes"], eintrag["mime"], vorhandene,
+            )
+
+    datei_urls: dict[str, str] = {}
+    dateien = _collect_local_attachments(abschnitte, quellverzeichnis)
+    if dateien:
+        anhaenge = get_page_attachments(base_url, headers, page["id"])
+        for src, eintrag in dateien.items():
+            ergebnis = upsert_attachment(
+                base_url, headers, page["id"], eintrag["name"], eintrag["bytes"],
+                eintrag["name"], anhaenge,
+            )
+            datei_urls[src] = f"/attachments/{ergebnis['id']}"
+
+    umgeschrieben = _strip_html_anchors(markdown)
+    umgeschrieben = _rewrite_image_links(umgeschrieben, bild_urls)
+    umgeschrieben = _rewrite_file_links(umgeschrieben, datei_urls)
+    umgeschrieben = _rewrite_internal_links(
+        umgeschrieben, name, _build_single_page_heading_map(name, markdown),
+        {name: page["slug"]}, book["slug"],
+    )
+    if umgeschrieben != markdown:
+        update_single_page(base_url, headers, page["id"], name, umgeschrieben)
+
     return {
         "id": page["id"],
         "slug": page["slug"],
