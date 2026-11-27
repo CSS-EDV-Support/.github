@@ -1218,6 +1218,28 @@ def _build_single_page_heading_map(name: str, markdown: str) -> dict[str, dict]:
     return heading_map
 
 
+def get_book(base_url: str, headers: dict, book_id: int) -> dict | None:
+    """Liest ein Buch per ID. Gibt None zurueck, wenn es nicht existiert (HTTP 404)."""
+    url = urljoin(base_url, f"/api/books/{book_id}")
+    try:
+        return _api_request("GET", url, headers)
+    except HTTPError as fehler:
+        if fehler.code == 404:
+            return None
+        raise
+
+
+def get_chapter(base_url: str, headers: dict, chapter_id: int) -> dict | None:
+    """Liest ein Kapitel per ID. Gibt None zurueck, wenn es nicht existiert (HTTP 404)."""
+    url = urljoin(base_url, f"/api/chapters/{chapter_id}")
+    try:
+        return _api_request("GET", url, headers)
+    except HTTPError as fehler:
+        if fehler.code == 404:
+            return None
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------

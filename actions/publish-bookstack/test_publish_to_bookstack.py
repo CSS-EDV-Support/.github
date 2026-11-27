@@ -20,6 +20,11 @@ import zipfile
 import unittest
 from pathlib import Path
 from unittest import mock
+import contextlib
+import os
+import sys
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import publish_to_bookstack as pub
 from publish_to_bookstack import (
@@ -472,6 +477,150 @@ class SinglePageHeadingMapTests(unittest.TestCase):
     def test_page_name_has_no_anchor(self):
         karte = pub._build_single_page_heading_map("Seite A", self.MD)
         self.assertEqual(karte["seite-a"], {"page": "Seite A", "anchor": None})
+
+
+class FakeBookStack:
+    """Ersetzt pub._api_request: beantwortet BookStack-Aufrufe aus Testdaten und
+    protokolliert jeden Aufruf als {"method", "path", "query", "payload"}."""
+
+    def __init__(self, books=(), chapters=(), pages=(), gallery=(), attachments=(),
+                 filter_ignorieren=False, fehler=None):
+        self.books = list(books)
+        self.chapters = list(chapters)
+        self.pages = list(pages)
+        self.gallery = list(gallery)
+        self.attachments = list(attachments)
+        # True: GET /api/pages liefert alle Seiten, auch wenn filter[book_id] gesetzt ist.
+        self.filter_ignorieren = filter_ignorieren
+        # {(methode, pfad): statuscode}: der Aufruf endet mit einem HTTPError.
+        self.fehler = dict(fehler or {})
+        self.aufrufe: list[dict] = []
+        # Alle erzeugten HTTPError; schliessen() schließt sie am Testende.
+        self._fehlerobjekte: list[HTTPError] = []
+
+    def __call__(self, method, url, headers, data=None, content_type=None):
+        teile = urlsplit(url)
+        query = parse_qs(teile.query)
+        nutzlast = data
+        if content_type == "application/json":
+            nutzlast = pub.json.loads(data)
+        self.aufrufe.append({"method": method, "path": teile.path,
+                             "query": query, "payload": nutzlast})
+
+        if (method, teile.path) in self.fehler:
+            raise self._http_fehler(url, self.fehler[(method, teile.path)], "Error")
+
+        # Numerische ID im letzten Pfadsegment durch {id} ersetzen: "/api/books/977" -> Route.
+        segmente = teile.path.split("/")
+        kennung = None
+        if segmente[-1].isdecimal():
+            kennung = int(segmente[-1])
+            segmente[-1] = "{id}"
+        route = (method, "/".join(segmente))
+
+        if route == ("GET", "/api/books/{id}"):
+            return self._datensatz(self.books, kennung, url)
+        if route == ("GET", "/api/chapters/{id}"):
+            return self._datensatz(self.chapters, kennung, url)
+        if route == ("GET", "/api/pages"):
+            seiten = self.pages
+            if "filter[book_id]" in query and not self.filter_ignorieren:
+                seiten = [s for s in seiten
+                          if str(s.get("book_id")) in query["filter[book_id]"]]
+            return {"data": list(seiten), "total": len(seiten)}
+        if route == ("POST", "/api/pages"):
+            return {"id": 500, "slug": pub._book_name_to_slug(nutzlast["name"]), **nutzlast}
+        if route == ("PUT", "/api/pages/{id}"):
+            return {"id": kennung, "slug": pub._book_name_to_slug(nutzlast["name"]), **nutzlast}
+        if route == ("GET", "/api/image-gallery"):
+            return {"data": list(self.gallery), "total": len(self.gallery)}
+        if route == ("GET", "/api/attachments"):
+            return {"data": list(self.attachments), "total": len(self.attachments)}
+        if route == ("POST", "/api/image-gallery"):
+            return {"id": 70, "url": "/uploads/images/gallery/neu.png"}
+        if route == ("POST", "/api/attachments"):
+            return {"id": 31}
+        raise AssertionError(f"unerwarteter Aufruf {method} {url}")
+
+    def _http_fehler(self, url: str, code: int, text: str) -> HTTPError:
+        """HTTPError wie von urlopen. Der Antwortstrom bleibt lesbar (e.read() liefert
+        b""), damit Fehlerbehandlung wie in main() ihn auslesen kann; geschlossen wird
+        erst in schliessen(), sonst meldet Python eine ResourceWarning."""
+        fehler = HTTPError(url, code, text, None, io.BytesIO(b""))
+        self._fehlerobjekte.append(fehler)
+        return fehler
+
+    def schliessen(self) -> None:
+        """Schließt alle erzeugten HTTPError (Aufräumen am Testende)."""
+        for fehler in self._fehlerobjekte:
+            fehler.close()
+
+    def _datensatz(self, bestand: list[dict], kennung: int, url: str) -> dict:
+        """Liefert den Datensatz mit dieser ID oder wirft wie BookStack einen 404."""
+        for eintrag in bestand:
+            if eintrag.get("id") == kennung:
+                return eintrag
+        raise self._http_fehler(url, 404, "Not Found")
+
+    def schreibende(self) -> list[dict]:
+        """Alle protokollierten Aufrufe außer GET."""
+        return [a for a in self.aufrufe if a["method"] != "GET"]
+
+
+class EinzelseitenApiTestMixin:
+    """Hilfe für Tests des Einzelseiten-Modus gegen FakeBookStack.
+
+    Vor unittest.TestCase einbinden. Jeder Test, der _fake() nutzt, prüft am Ende
+    automatisch die Schutzregeln des Modus: kein DELETE und kein schreibender
+    Aufruf auf /api/books oder /api/chapters."""
+
+    def _fake(self, **daten) -> FakeBookStack:
+        fake = FakeBookStack(**daten)
+        patcher = mock.patch.object(pub, "_api_request", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(fake.schliessen)
+        self.addCleanup(self._pruefe_schutzregeln, fake)
+        return fake
+
+    def _pruefe_schutzregeln(self, fake: FakeBookStack) -> None:
+        loeschend = [a for a in fake.aufrufe if a["method"] == "DELETE"]
+        self.assertEqual(loeschend, [], "der Einzelseiten-Modus darf nichts löschen")
+        buch_oder_kapitel = [a for a in fake.schreibende()
+                             if a["path"].startswith(("/api/books", "/api/chapters"))]
+        self.assertEqual(buch_oder_kapitel, [],
+                         "der Einzelseiten-Modus darf Bücher und Kapitel nicht schreiben")
+
+
+class GetBookChapterTests(EinzelseitenApiTestMixin, unittest.TestCase):
+    BUCH = {"id": 977, "name": "Testbuch", "slug": "testbuch"}
+    KAPITEL = {"id": 949, "book_id": 977, "name": "Kapitel A", "slug": "kapitel-a"}
+
+    def test_get_book_returns_record(self):
+        fake = self._fake(books=[self.BUCH])
+        self.assertEqual(pub.get_book("https://bs", {}, 977)["slug"], "testbuch")
+        self.assertEqual([(a["method"], a["path"]) for a in fake.aufrufe],
+                         [("GET", "/api/books/977")])
+
+    def test_get_book_missing_returns_none(self):
+        self._fake(books=[self.BUCH])
+        self.assertIsNone(pub.get_book("https://bs", {}, 1))
+
+    def test_get_chapter_returns_record(self):
+        fake = self._fake(chapters=[self.KAPITEL])
+        self.assertEqual(pub.get_chapter("https://bs", {}, 949)["book_id"], 977)
+        self.assertEqual([(a["method"], a["path"]) for a in fake.aufrufe],
+                         [("GET", "/api/chapters/949")])
+
+    def test_get_chapter_missing_returns_none(self):
+        self._fake(chapters=[self.KAPITEL])
+        self.assertIsNone(pub.get_chapter("https://bs", {}, 1))
+
+    def test_other_http_errors_propagate(self):
+        self._fake(books=[self.BUCH], fehler={("GET", "/api/books/977"): 403})
+        with self.assertRaises(HTTPError) as ctx:
+            pub.get_book("https://bs", {}, 977)
+        self.assertEqual(ctx.exception.code, 403)
 
 
 if __name__ == "__main__":
