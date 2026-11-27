@@ -717,5 +717,150 @@ class SinglePageWriteTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(ergebnis["id"], 12)
 
 
+class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
+    BUCH = {"id": 977, "slug": "testbuch"}
+    KAPITEL = {"id": 949, "book_id": 977, "slug": "kapitel"}
+    SEITE_A = {"id": 12, "name": "Seite A", "book_id": 977, "chapter_id": None}
+
+    def _quelle(self, inhalt: str) -> str:
+        """Schreibt die Quelldatei (UTF-8) in ein Temp-Verzeichnis und gibt den Pfad zurück."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pfad = Path(tmp.name) / "seite.md"
+        pfad.write_text(inhalt, encoding="utf-8")
+        return str(pfad)
+
+    def _veroeffentliche(self, pfad: str, ziel: tuple[str, int], slug_map=None) -> dict:
+        """Ruft publish_single_page auf; die Fortschrittsausgabe landet in self.ausgabe."""
+        ausgabe = io.StringIO()
+        with contextlib.redirect_stdout(ausgabe):
+            ergebnis = pub.publish_single_page("https://bs", {}, pfad, ziel, slug_map)
+        self.ausgabe = ausgabe.getvalue()
+        return ergebnis
+
+    def test_book_target_new_page(self):
+        fake = self._fake(books=[self.BUCH])
+        ergebnis = self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("book", 977))
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("POST", "/api/pages"))
+        self.assertEqual(schreibend[0]["payload"],
+                         {"book_id": 977, "name": "Seite A", "markdown": "Text"})
+        self.assertEqual(ergebnis, {"id": 500, "slug": "seite-a",
+                                    "url": "/books/testbuch/page/seite-a"})
+        self.assertEqual(self.ausgabe,
+                         "  Target: book 977\n    Created: Seite A (ID 500)\n")
+
+    def test_chapter_target_new_page(self):
+        fake = self._fake(books=[self.BUCH], chapters=[self.KAPITEL])
+        ergebnis = self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("chapter", 949))
+        self.assertIn(("GET", "/api/chapters/949"),
+                      [(a["method"], a["path"]) for a in fake.aufrufe])
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("POST", "/api/pages"))
+        self.assertEqual(schreibend[0]["payload"],
+                         {"chapter_id": 949, "name": "Seite A", "markdown": "Text"})
+        self.assertEqual(ergebnis["url"], "/books/testbuch/page/seite-a")
+        self.assertEqual(
+            self.ausgabe,
+            "  Target: chapter 949 (book 977)\n    Created: Seite A (ID 500)\n")
+
+    def test_existing_page_in_book_is_updated(self):
+        fake = self._fake(books=[self.BUCH], pages=[self.SEITE_A])
+        ergebnis = self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("book", 977))
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("PUT", "/api/pages/12"))
+        self.assertEqual(schreibend[0]["payload"], {"name": "Seite A", "markdown": "Text"})
+        self.assertEqual(ergebnis, {"id": 12, "slug": "seite-a",
+                                    "url": "/books/testbuch/page/seite-a"})
+        self.assertEqual(self.ausgabe,
+                         "  Target: book 977\n    Updated: Seite A (ID 12)\n")
+
+    def test_existing_page_in_chapter_is_updated(self):
+        fake = self._fake(books=[self.BUCH], chapters=[self.KAPITEL],
+                          pages=[{**self.SEITE_A, "chapter_id": 949}])
+        ergebnis = self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("chapter", 949))
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("PUT", "/api/pages/12"))
+        self.assertEqual(ergebnis["id"], 12)
+
+    def test_same_name_in_other_chapter_is_untouched(self):
+        fake = self._fake(books=[self.BUCH], chapters=[self.KAPITEL],
+                          pages=[{**self.SEITE_A, "chapter_id": 950}])
+        self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("chapter", 949))
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("POST", "/api/pages"))
+        self.assertEqual(schreibend[0]["payload"]["chapter_id"], 949)
+        self.assertEqual([a for a in fake.aufrufe if a["path"] == "/api/pages/12"], [])
+
+    def test_book_not_found_aborts_without_write(self):
+        fake = self._fake()
+        with self.assertRaises(LookupError) as ctx:
+            self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("book", 977))
+        self.assertEqual(str(ctx.exception), "Book 977 not found.")
+        self.assertEqual(fake.schreibende(), [])
+
+    def test_chapter_not_found_aborts_without_write(self):
+        fake = self._fake(books=[self.BUCH])
+        with self.assertRaises(LookupError) as ctx:
+            self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("chapter", 949))
+        self.assertEqual(str(ctx.exception), "Chapter 949 not found.")
+        self.assertEqual(fake.schreibende(), [])
+
+    def test_book_of_chapter_not_found_aborts(self):
+        fake = self._fake(books=[self.BUCH],
+                          chapters=[{**self.KAPITEL, "book_id": 978}])
+        with self.assertRaises(LookupError) as ctx:
+            self._veroeffentliche(self._quelle("# Seite A\n\nText\n"), ("chapter", 949))
+        self.assertEqual(str(ctx.exception), "Book 978 not found.")
+        self.assertEqual(fake.schreibende(), [])
+
+    def test_link_map_rewrites_cross_book_links(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle("# Seite A\n\n[X](andere.md)\n"), ("book", 977),
+                              slug_map={"andere.md": "anderes-buch"})
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual(schreibend[0]["payload"]["markdown"], "[X](/books/anderes-buch)")
+
+    def test_ignore_marker_aborts_without_api_call(self):
+        fake = self._fake(books=[self.BUCH])
+        pfad = self._quelle("# Seite A\n\nText\n<!-- bookstack:ignore -->\n")
+        with self.assertRaises(ValueError) as ctx:
+            self._veroeffentliche(pfad, ("book", 977))
+        self.assertEqual(
+            str(ctx.exception),
+            f"<!-- bookstack:ignore --> is not supported in single-page mode ({pfad}).")
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_page_named_inhaltsverzeichnis_aborts_without_api_call(self):
+        fake = self._fake(books=[self.BUCH])
+        pfad = self._quelle("# Inhaltsverzeichnis\n\nText\n")
+        with self.assertRaises(ValueError) as ctx:
+            self._veroeffentliche(pfad, ("book", 977))
+        self.assertEqual(
+            str(ctx.exception),
+            f"Page name 'Inhaltsverzeichnis' is not supported in single-page mode ({pfad}).")
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_ignore_below_marker_is_still_allowed(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(
+            self._quelle("# Seite A\n\nText\n<!-- bookstack:ignore-below -->\nintern\n"),
+            ("book", 977))
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual(schreibend[0]["payload"]["markdown"], "Text")
+
+
 if __name__ == "__main__":
     unittest.main()

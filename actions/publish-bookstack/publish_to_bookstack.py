@@ -1295,6 +1295,68 @@ def update_single_page(base_url: str, headers: dict, page_id: int,
     return _api_json("PUT", url, headers, payload)
 
 
+def publish_single_page(base_url: str, headers: dict, source_path: str,
+                        target: tuple[str, int],
+                        slug_map: dict[str, str] | None = None) -> dict:
+    """Veroeffentlicht eine Quelldatei als Einzelseite in einem Buch oder Kapitel.
+
+    target ist (art, id) wie von parse_page_target. Gibt {"id", "slug", "url"}
+    zurueck, die URL relativ als /books/<buch-slug>/page/<seiten-slug>. Wirft
+    ValueError bei <!-- bookstack:ignore --> oder Seitenname 'Inhaltsverzeichnis'
+    (vor jedem API-Aufruf) und LookupError bei fehlendem Buch/Kapitel oder
+    mehrdeutiger Zielseite; HTTPError wird durchgereicht.
+    """
+    name, markdown = read_single_page(source_path)
+
+    # Der Einzelseiten-Modus kennt weder ignorierte Abschnitte noch ein Inhaltsverzeichnis.
+    if BOOKSTACK_IGNORE_MARKER in markdown:
+        raise ValueError(
+            f"{BOOKSTACK_IGNORE_MARKER} is not supported in single-page mode ({source_path})."
+        )
+    if name == "Inhaltsverzeichnis":
+        raise ValueError(
+            f"Page name 'Inhaltsverzeichnis' is not supported in single-page mode ({source_path})."
+        )
+
+    if slug_map:
+        markdown = _rewrite_cross_book_links(markdown, slug_map)
+
+    # Ziel aufloesen; beim Kapitel kommt das Buch (und damit sein Slug) aus dem Kapitel.
+    art, ziel_id = target
+    if art == "chapter":
+        chapter = get_chapter(base_url, headers, ziel_id)
+        if chapter is None:
+            raise LookupError(f"Chapter {ziel_id} not found.")
+        book_id = chapter["book_id"]
+        chapter_id = ziel_id
+    else:
+        book_id = ziel_id
+        chapter_id = None
+    book = get_book(base_url, headers, book_id)
+    if book is None:
+        raise LookupError(f"Book {book_id} not found.")
+    if chapter_id is not None:
+        print(f"  Target: chapter {chapter_id} (book {book_id})")
+    else:
+        print(f"  Target: book {book_id}")
+
+    pages = get_pages_in_book(base_url, headers, book_id)
+    existing = _find_page_in_target(pages, name, chapter_id)
+    if existing is not None:
+        page = update_single_page(base_url, headers, existing["id"], name, markdown)
+        print(f"    Updated: {name} (ID {page['id']})")
+    else:
+        page = create_single_page(base_url, headers, name, markdown,
+                                  book_id=book_id, chapter_id=chapter_id)
+        print(f"    Created: {name} (ID {page['id']})")
+
+    return {
+        "id": page["id"],
+        "slug": page["slug"],
+        "url": f"/books/{book['slug']}/page/{page['slug']}",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
