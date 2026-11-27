@@ -431,5 +431,48 @@ class ReadSinglePageTests(unittest.TestCase):
         self.assertEqual(name, "y")
 
 
+class SinglePageHeadingMapTests(unittest.TestCase):
+    MD = ("Intro\n\n## Überblick\ntext\n\n### Zugriff einrichten\ntext\n\n"
+          "#### Details zur Konfiguration\ntext\n\n## Größe & Maße\ntext\n")
+
+    def _rewrite(self, md_link: str) -> str:
+        """Schreibt einen Sprungmarken-Link mit der Karte der Beispielseite um."""
+        karte = pub._build_single_page_heading_map("Seite A", self.MD)
+        return _rewrite_internal_links(md_link, "Seite A", karte, {"Seite A": "seite-a"}, "buch")
+
+    def test_link_to_h2_becomes_bkmrk(self):
+        self.assertEqual(self._rewrite("[a](#überblick)"), "[a](#bkmrk-%C3%9Cberblick)")
+
+    def test_link_to_h4_becomes_bkmrk(self):
+        self.assertEqual(self._rewrite("[a](#details-zur-konfiguration)"),
+                         "[a](#bkmrk-details-zur-konfigur)")
+
+    def test_umlaut_and_sharp_s_heading(self):
+        self.assertEqual(self._rewrite("[a](#größe--maße)"),
+                         "[a](#bkmrk-gr%C3%B6%C3%9Fe-%26-ma%C3%9Fe)")
+
+    def test_link_to_page_name_points_at_page(self):
+        self.assertEqual(self._rewrite("[oben](#seite-a)"), "[oben](/books/buch/page/seite-a)")
+
+    def test_unknown_anchor_is_left_untouched(self):
+        self.assertEqual(self._rewrite("[x](#gibt-es-nicht)"), "[x](#gibt-es-nicht)")
+
+    def test_duplicate_headings_numbered_like_book_mode(self):
+        # Wie _build_heading_page_map: Bei gleichem Slug gewinnt die zweite Ueberschrift (-1).
+        karte = pub._build_single_page_heading_map("Seite A", "## Überblick\n\n### Überblick\n")
+        self.assertEqual(karte["überblick"]["anchor"], "bkmrk-%C3%9Cberblick-1")
+
+    def test_matches_book_mode_for_h3_to_h6(self):
+        md = "### Eins\ntext\n\n#### Zwei\ntext\n\n##### Drei\n\n###### Vier\n\n### Eins\n"
+        self.assertEqual(
+            pub._build_single_page_heading_map("Seite A", md),
+            _build_heading_page_map([{"title": "Seite A", "content": md}]),
+        )
+
+    def test_page_name_has_no_anchor(self):
+        karte = pub._build_single_page_heading_map("Seite A", self.MD)
+        self.assertEqual(karte["seite-a"], {"page": "Seite A", "anchor": None})
+
+
 if __name__ == "__main__":
     unittest.main()

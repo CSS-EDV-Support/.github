@@ -1200,6 +1200,24 @@ def read_single_page(path: str) -> tuple[str, str]:
     return name, "\n".join(lines).strip()
 
 
+def _build_single_page_heading_map(name: str, markdown: str) -> dict[str, dict]:
+    """Sprungmarken-Karte fuer genau eine Seite, Format wie _build_heading_page_map.
+
+    Liefert {github_slug: {"page": name, "anchor": bkmrk-id | None}}. Der Seitenname
+    steht ohne Anker darin; H2-H6 (die H1 ist der Seitenname und fehlt im Markdown)
+    bekommen ihre IDs in Dokumentreihenfolge aus einem gemeinsamen used_ids-Set.
+    """
+    heading_map: dict[str, dict] = {_heading_slug(name): {"page": name, "anchor": None}}
+    used_ids: set[str] = set()
+    for m in re.finditer(r'^#{2,6}\s+(.+)$', markdown, re.MULTILINE):
+        heading_text = m.group(1).strip()
+        heading_map[_heading_slug(heading_text)] = {
+            "page": name,
+            "anchor": _bookstack_anchor_id(heading_text, used_ids),
+        }
+    return heading_map
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
