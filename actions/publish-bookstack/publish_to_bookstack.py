@@ -1179,6 +1179,27 @@ def parse_page_target(text: str) -> tuple[str, int]:
     return treffer.group(1), int(treffer.group(2))
 
 
+def read_single_page(path: str) -> tuple[str, str]:
+    """Liest eine Quelldatei als Einzelseite. Gibt (seitenname, markdown) zurueck.
+
+    Alles ab dem 'ignore-below'-Marker wird abgeschnitten. Die erste Zeile mit
+    '# ' liefert den Seitennamen und wird aus dem Markdown entfernt; ohne H1
+    dient der Dateiname (ohne Endung) als Seitenname.
+    """
+    content = Path(path).read_text(encoding="utf-8")
+    content = content.split(BOOKSTACK_IGNORE_BELOW_MARKER, 1)[0]
+    lines = content.split("\n")
+
+    name = Path(path).stem
+    for i, line in enumerate(lines):
+        if line.startswith("# "):
+            name = line[2:].strip()
+            del lines[i]
+            break
+
+    return name, "\n".join(lines).strip()
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------

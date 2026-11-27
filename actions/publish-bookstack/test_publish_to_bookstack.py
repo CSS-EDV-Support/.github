@@ -389,5 +389,47 @@ class ParsePageTargetTests(unittest.TestCase):
                 )
 
 
+class ReadSinglePageTests(unittest.TestCase):
+    def _lesen(self, dateiname: str, inhalt: str) -> tuple[str, str]:
+        """Schreibt die Quelldatei (UTF-8) in ein Temp-Verzeichnis und liest sie ein."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pfad = Path(tmp) / dateiname
+            pfad.write_text(inhalt, encoding="utf-8")
+            return pub.read_single_page(str(pfad))
+
+    def test_h1_becomes_name_and_is_removed(self):
+        self.assertEqual(
+            self._lesen("seite.md", "# Seite A\n\nIntro\n\n## Teil\nText\n"),
+            ("Seite A", "Intro\n\n## Teil\nText"),
+        )
+
+    def test_only_first_h1_is_used(self):
+        name, markdown = self._lesen("seite.md", "# Eins\n\nText\n\n# Zwei\n")
+        self.assertEqual(name, "Eins")
+        self.assertEqual(markdown, "Text\n\n# Zwei")
+
+    def test_without_h1_uses_file_stem(self):
+        name, markdown = self._lesen("Mein-Artikel.md", "Text\n\n## Teil\n")
+        self.assertEqual(name, "Mein-Artikel")
+        self.assertEqual(markdown, "Text\n\n## Teil")
+
+    def test_h2_is_not_taken_as_name(self):
+        name, markdown = self._lesen("x.md", "## Nur H2\nText")
+        self.assertEqual(name, "x")
+        self.assertTrue(markdown.startswith("## Nur H2"))
+
+    def test_ignore_below_cuts_rest(self):
+        _, markdown = self._lesen(
+            "seite.md",
+            "# A\nsichtbar\n<!-- bookstack:ignore-below -->\ngeheim\n",
+        )
+        self.assertNotIn("geheim", markdown)
+        self.assertIn("sichtbar", markdown)
+
+    def test_h1_below_ignore_marker_is_not_used(self):
+        name, _ = self._lesen("y.md", "Text\n<!-- bookstack:ignore-below -->\n# Spät\n")
+        self.assertEqual(name, "y")
+
+
 if __name__ == "__main__":
     unittest.main()
