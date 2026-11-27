@@ -1162,6 +1162,24 @@ def publish_to_bookstack(
 
 
 # ---------------------------------------------------------------------------
+# Einzelseiten-Modus
+# ---------------------------------------------------------------------------
+
+def parse_page_target(text: str) -> tuple[str, int]:
+    """Zerlegt --page-target ('book:<id>' oder 'chapter:<id>') in (art, id).
+
+    Wirft ValueError mit dem ungekuerzten Originalwert, wenn das Format nicht
+    passt. [0-9] statt \\d, damit keine Unicode-Ziffern durchgehen.
+    """
+    treffer = re.fullmatch(r"(book|chapter):([0-9]+)", text.strip())
+    if not treffer:
+        raise ValueError(
+            f"Invalid --page-target '{text}': expected book:<id> or chapter:<id>"
+        )
+    return treffer.group(1), int(treffer.group(2))
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 

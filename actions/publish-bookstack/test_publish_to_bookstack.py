@@ -367,5 +367,27 @@ class UpsertGalleryImageTests(unittest.TestCase):
         self.assertEqual(len(self.aufrufe), 1, "der zweite Aufruf darf nicht erneut hochladen")
 
 
+class ParsePageTargetTests(unittest.TestCase):
+    def test_book_target(self):
+        self.assertEqual(pub.parse_page_target("book:977"), ("book", 977))
+
+    def test_chapter_target(self):
+        self.assertEqual(pub.parse_page_target("chapter:949"), ("chapter", 949))
+
+    def test_surrounding_whitespace_is_ignored(self):
+        self.assertEqual(pub.parse_page_target(" chapter:949 "), ("chapter", 949))
+
+    def test_invalid_values_raise_with_message(self):
+        for wert in ["kapitel:949", "949", "book:", "book:abc", "Book:977",
+                     "book:9a", "book:977:1", "chapter:-3", "book:١٢"]:
+            with self.subTest(wert=wert):
+                with self.assertRaises(ValueError) as ctx:
+                    pub.parse_page_target(wert)
+                self.assertEqual(
+                    str(ctx.exception),
+                    f"Invalid --page-target '{wert}': expected book:<id> or chapter:<id>",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
