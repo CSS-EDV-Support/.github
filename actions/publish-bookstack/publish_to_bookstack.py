@@ -1240,6 +1240,38 @@ def get_chapter(base_url: str, headers: dict, chapter_id: int) -> dict | None:
         raise
 
 
+def get_pages_in_book(base_url: str, headers: dict, book_id: int) -> list[dict]:
+    """Liest die Seiten eines Buchs, mit Filter auf dem Server.
+
+    Der Serverfilter kann ignoriert werden; deshalb wird lokal nochmals auf
+    book_id geprueft, damit nie Seiten fremder Buecher zurueckkommen.
+    """
+    url = urljoin(base_url, f"/api/pages?filter[book_id]={book_id}")
+    return [p for p in _api_get_all(url, headers) if p.get("book_id") == book_id]
+
+
+def _find_page_in_target(pages: list[dict], name: str,
+                         chapter_id: int | None) -> dict | None:
+    """Sucht die Zielseite anhand des Namens im Buch (chapter_id None) oder Kapitel.
+
+    Bei Buchziel zaehlen nur Seiten ohne Kapitel (chapter_id None oder 0). Gibt None
+    zurueck, wenn nichts passt; wirft LookupError bei mehreren Treffern.
+    """
+    treffer = [
+        p for p in pages
+        if p.get("name") == name
+        and (p.get("chapter_id") == chapter_id if chapter_id is not None
+             else not p.get("chapter_id"))
+    ]
+    if len(treffer) > 1:
+        ids = ", ".join(str(p["id"]) for p in treffer)
+        raise LookupError(
+            f"Multiple pages named '{name}' found in target (IDs {ids}), "
+            "cannot decide which to update."
+        )
+    return treffer[0] if treffer else None
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------

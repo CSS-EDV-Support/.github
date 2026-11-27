@@ -623,5 +623,66 @@ class GetBookChapterTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(ctx.exception.code, 403)
 
 
+class FindPageInTargetTests(unittest.TestCase):
+    def test_book_target_matches_page_without_chapter(self):
+        seiten = [
+            {"id": 11, "name": "Seite A", "book_id": 977, "chapter_id": None},
+            {"id": 12, "name": "Seite B", "book_id": 977, "chapter_id": 0},
+        ]
+        self.assertEqual(pub._find_page_in_target(seiten, "Seite A", None)["id"], 11)
+        self.assertEqual(pub._find_page_in_target(seiten, "Seite B", None)["id"], 12)
+
+    def test_book_target_ignores_page_in_chapter(self):
+        seiten = [{"id": 11, "name": "Seite A", "book_id": 977, "chapter_id": 949}]
+        self.assertIsNone(pub._find_page_in_target(seiten, "Seite A", None))
+
+    def test_chapter_target_matches_only_that_chapter(self):
+        seiten = [
+            {"id": 11, "name": "Seite A", "book_id": 977, "chapter_id": 949},
+            {"id": 12, "name": "Seite A", "book_id": 977, "chapter_id": 950},
+        ]
+        self.assertEqual(pub._find_page_in_target(seiten, "Seite A", 949)["id"], 11)
+
+    def test_name_must_match_exactly(self):
+        seiten = [{"id": 11, "name": "Seite a", "book_id": 977, "chapter_id": None}]
+        self.assertIsNone(pub._find_page_in_target(seiten, "Seite A", None))
+
+    def test_multiple_matches_in_target(self):
+        seiten = [
+            {"id": 12, "name": "Seite A", "book_id": 977, "chapter_id": None},
+            {"id": 13, "name": "Seite A", "book_id": 977, "chapter_id": 0},
+        ]
+        with self.assertRaises(LookupError) as ctx:
+            pub._find_page_in_target(seiten, "Seite A", None)
+        self.assertEqual(
+            str(ctx.exception),
+            "Multiple pages named 'Seite A' found in target (IDs 12, 13), "
+            "cannot decide which to update.",
+        )
+
+
+class GetPagesInBookTests(EinzelseitenApiTestMixin, unittest.TestCase):
+    def test_uses_server_filter(self):
+        fake = self._fake(pages=[
+            {"id": 11, "name": "Seite A", "book_id": 977, "chapter_id": None},
+        ])
+        seiten = pub.get_pages_in_book("https://bs", {}, 977)
+        self.assertEqual([s["id"] for s in seiten], [11])
+        abfragen = [a for a in fake.aufrufe if a["path"] == "/api/pages"]
+        self.assertEqual(len(abfragen), 1)
+        self.assertEqual(abfragen[0]["query"]["filter[book_id]"], ["977"])
+
+    def test_foreign_book_pages_are_dropped(self):
+        self._fake(
+            pages=[
+                {"id": 11, "name": "Seite A", "book_id": 977, "chapter_id": None},
+                {"id": 99, "name": "Seite A", "book_id": 5, "chapter_id": None},
+            ],
+            filter_ignorieren=True,
+        )
+        seiten = pub.get_pages_in_book("https://bs", {}, 977)
+        self.assertEqual([s["id"] for s in seiten], [11])
+
+
 if __name__ == "__main__":
     unittest.main()
