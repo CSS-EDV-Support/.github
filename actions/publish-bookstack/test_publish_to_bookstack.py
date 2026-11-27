@@ -684,5 +684,38 @@ class GetPagesInBookTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual([s["id"] for s in seiten], [11])
 
 
+class SinglePageWriteTests(EinzelseitenApiTestMixin, unittest.TestCase):
+    def test_create_in_book_sends_book_id_only(self):
+        fake = self._fake()
+        ergebnis = pub.create_single_page("https://bs", {}, "Seite A", "Text", book_id=977)
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("POST", "/api/pages"))
+        self.assertEqual(schreibend[0]["payload"],
+                         {"book_id": 977, "name": "Seite A", "markdown": "Text"})
+        self.assertEqual(ergebnis["id"], 500)
+
+    def test_create_in_chapter_sends_chapter_id_only(self):
+        fake = self._fake()
+        pub.create_single_page("https://bs", {}, "Seite A", "Text", chapter_id=949)
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("POST", "/api/pages"))
+        self.assertEqual(schreibend[0]["payload"],
+                         {"chapter_id": 949, "name": "Seite A", "markdown": "Text"})
+
+    def test_update_sends_name_and_markdown_only(self):
+        fake = self._fake()
+        ergebnis = pub.update_single_page("https://bs", {}, 12, "Seite A", "Neu")
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["path"]),
+                         ("PUT", "/api/pages/12"))
+        self.assertEqual(schreibend[0]["payload"], {"name": "Seite A", "markdown": "Neu"})
+        self.assertEqual(ergebnis["id"], 12)
+
+
 if __name__ == "__main__":
     unittest.main()

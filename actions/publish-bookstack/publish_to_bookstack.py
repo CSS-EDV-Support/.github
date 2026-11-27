@@ -1272,6 +1272,29 @@ def _find_page_in_target(pages: list[dict], name: str,
     return treffer[0] if treffer else None
 
 
+def create_single_page(base_url: str, headers: dict, name: str, markdown: str,
+                       book_id: int | None = None,
+                       chapter_id: int | None = None) -> dict:
+    """Legt eine Einzelseite an, im Kapitel (chapter_id) oder sonst direkt im Buch.
+
+    Die Nutzlast enthaelt bewusst weder priority noch tags und je nach Ziel nur
+    chapter_id oder book_id; chapter_id hat Vorrang.
+    """
+    url = urljoin(base_url, "/api/pages")
+    payload = ({"chapter_id": chapter_id} if chapter_id is not None
+               else {"book_id": book_id})
+    payload.update({"name": name, "markdown": markdown})
+    return _api_json("POST", url, headers, payload)
+
+
+def update_single_page(base_url: str, headers: dict, page_id: int,
+                       name: str, markdown: str) -> dict:
+    """Aktualisiert Name und Inhalt einer Einzelseite; priority und tags bleiben unberuehrt."""
+    url = urljoin(base_url, f"/api/pages/{page_id}")
+    payload = {"name": name, "markdown": markdown}
+    return _api_json("PUT", url, headers, payload)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
