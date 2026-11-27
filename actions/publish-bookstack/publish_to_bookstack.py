@@ -1395,6 +1395,87 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
     }
 
 
+def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
+    """Einzelseiten-Modus von main(): veroeffentlicht readme_path als eine Seite.
+
+    Alle Pruefungen laufen vor dem ersten API-Aufruf und enden mit Exit 1. --output
+    bleibt bewusst ohne Wirkung; es wird weder geprueft noch eine Datei erzeugt.
+    """
+    # 1. Optionen des Buchmodus sind mit --page-target nicht vertraeglich.
+    unvertraeglich = [
+        option for option, wert in (
+            ("--book-name", args.book_name),
+            ("--product-tag", args.product_tag),
+            ("--instance-id", args.instance_id),
+            ("--collection", args.collection),
+            ("--collection-name", args.collection_name),
+            ("--collection-target-page", args.collection_target_page),
+        ) if wert is not None
+    ]
+    if unvertraeglich:
+        print(
+            f"Error: --page-target cannot be combined with {', '.join(unvertraeglich)}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # 2. Ziel zerlegen.
+    try:
+        target = parse_page_target(args.page_target)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # 3. Ohne --upload gibt es im Einzelseiten-Modus nichts zu tun.
+    if not args.upload:
+        print("Error: --page-target requires --upload.", file=sys.stderr)
+        sys.exit(1)
+
+    # 4. Zugangsdaten wie im Buchmodus.
+    base_url = os.environ.get("BOOKSTACK_URL", "").rstrip("/")
+    token_id = os.environ.get("BOOKSTACK_TOKEN_ID", "")
+    token_secret = os.environ.get("BOOKSTACK_TOKEN_SECRET", "")
+
+    if not all([base_url, token_id, token_secret]):
+        print(
+            "Error: Set BOOKSTACK_URL, BOOKSTACK_TOKEN_ID, and "
+            "BOOKSTACK_TOKEN_SECRET environment variables.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    headers = _api_headers(token_id, token_secret, args.user_agent)
+
+    # 5. Link-Map wie im Buchmodus (Datei oder Inline-Text), Slugs deterministisch.
+    link_map_raw = args.link_map or ""
+    if link_map_raw:
+        candidate = Path(link_map_raw)
+        if candidate.is_file():
+            link_map_raw = candidate.read_text(encoding="utf-8")
+    link_map = _parse_link_map(link_map_raw)
+    slug_map = _resolve_link_map_slugs(link_map, None, None) if link_map else None
+
+    # 6. Veroeffentlichen.
+    try:
+        ergebnis = publish_single_page(
+            base_url, headers, str(readme_path), target, slug_map,
+        )
+    except HTTPError as e:
+        body = e.read().decode() if hasattr(e, "read") else ""
+        print(f"Error: {e.code} {e.reason}", file=sys.stderr)
+        if body:
+            print(body, file=sys.stderr)
+        sys.exit(1)
+    except (ValueError, LookupError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # 7. Ausgabe wie im Buchmodus.
+    print(f"  Page ID: {ergebnis['id']}")
+    print(f"  Page URL: {base_url}{ergebnis['url']}")
+    print("Done.")
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1451,12 +1532,25 @@ def main():
             "'filename.md = Book Name' entry per line."
         ),
     )
+    parser.add_argument(
+        "--page-target", default=None,
+        help=(
+            "Publish the source file as a single page into an existing book or "
+            "chapter: 'book:<id>' or 'chapter:<id>'. Requires --upload; cannot be "
+            "combined with --book-name, --product-tag, --instance-id, --collection, "
+            "--collection-name or --collection-target-page; --output is ignored."
+        ),
+    )
     args = parser.parse_args()
 
     readme_path = Path(args.readme)
     if not readme_path.exists():
         print(f"Error: {readme_path} not found.", file=sys.stderr)
         sys.exit(1)
+
+    if args.page_target:
+        _main_einzelseite(args, readme_path)
+        return
 
     # 1. Parse and split README
     book_name, description, sections = split_readme_into_sections(str(readme_path))

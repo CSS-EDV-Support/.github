@@ -963,5 +963,170 @@ class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCa
         self.assertIn("[hin](#bkmrk-teil)", markdown)
 
 
+# Gültige Zugangsdaten für main(); der Host ist ein reservierter Testname (.test), nie echt.
+GUELTIGE_ENV = {
+    "BOOKSTACK_URL": "https://bookstack.example.test",
+    "BOOKSTACK_TOKEN_ID": "test-token-id",
+    "BOOKSTACK_TOKEN_SECRET": "test-token-secret",
+}
+
+
+class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
+    """main() im Einzelseiten-Modus (--page-target) gegen FakeBookStack.
+
+    Jeder Test bekommt ein Temp-Verzeichnis mit einer README.md (Standard: die Seite
+    "Seite A"); _starte() wechselt hinein und ruft main() wie die Action auf.
+    """
+    BUCH = {"id": 977, "name": "Testbuch", "slug": "testbuch"}
+    QUELLE = "# Seite A\n\nText\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.verz = Path(tmp.name)
+        self._quelle(self.QUELLE)
+
+    def _quelle(self, inhalt: str) -> None:
+        """Ersetzt die README.md des Temp-Verzeichnisses (UTF-8)."""
+        (self.verz / "README.md").write_text(inhalt, encoding="utf-8")
+
+    def _starte(self, *argv: str,
+                env: dict[str, str] = GUELTIGE_ENV) -> tuple[int | None, str, str]:
+        """Ruft main() mit diesen Argumenten und genau diesen Umgebungsvariablen auf.
+
+        Liefert (exit_code | None, stdout, stderr); None heißt: main() kehrte normal zurück.
+        """
+        # Sicherung: ohne _fake() ginge der Aufruf an das echte BookStack.
+        self.assertIsInstance(pub._api_request, FakeBookStack,
+                              "_starte() braucht vorher _fake()")
+        alt = os.getcwd()
+        os.chdir(self.verz)
+        # Läuft vor tmp.cleanup (umgekehrte Reihenfolge), das Verzeichnis ist dann frei.
+        self.addCleanup(os.chdir, alt)
+        out, err = io.StringIO(), io.StringIO()
+        code = None
+        with mock.patch.object(sys, "argv", ["publish_to_bookstack.py", *argv]), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                pub.main()
+            except SystemExit as ende:
+                code = ende.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_incompatible_options_fail(self):
+        fake = self._fake(books=[self.BUCH])
+        # Ohne --upload: die Verträglichkeitsprüfung kommt vor der Upload-Prüfung.
+        for option, wert in (("--book-name", "X"), ("--product-tag", "X"),
+                             ("--instance-id", "X"), ("--collection", "d"),
+                             ("--collection-name", "X"), ("--collection-target-page", "X")):
+            with self.subTest(option=option):
+                code, out, err = self._starte("--page-target", "book:977", option, wert)
+                self.assertEqual(code, 1)
+                self.assertIn(f"Error: --page-target cannot be combined with {option}.", err)
+                self.assertEqual(fake.aufrufe, [])
+        # Mehrere Optionen: Liste in fester Reihenfolge, nicht in der Reihenfolge der Argumente.
+        with self.subTest(option="mehrere"):
+            code, out, err = self._starte("--page-target", "book:977",
+                                          "--collection", "d", "--book-name", "X")
+            self.assertEqual(code, 1)
+            self.assertIn(
+                "Error: --page-target cannot be combined with --book-name, --collection.", err)
+            self.assertEqual(fake.aufrufe, [])
+
+    def test_invalid_page_target_fails(self):
+        fake = self._fake(books=[self.BUCH])
+        # Ohne --upload: die Zielprüfung kommt vor der Upload-Prüfung.
+        code, out, err = self._starte("--page-target", "kapitel:949")
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "Error: Invalid --page-target 'kapitel:949': expected book:<id> or chapter:<id>",
+            err)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_without_upload_fails(self):
+        fake = self._fake(books=[self.BUCH])
+        code, out, err = self._starte("--page-target", "book:977")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: --page-target requires --upload.", err)
+        self.assertEqual(fake.aufrufe, [])
+        # Außer der Quelldatei darf nichts entstanden sein (kein ZIP).
+        self.assertEqual([p.name for p in self.verz.iterdir()], ["README.md"])
+
+    def test_ignore_marker_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH])
+        self._quelle("# Seite A\n\nText\n<!-- bookstack:ignore -->\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977")
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "Error: <!-- bookstack:ignore --> is not supported in single-page mode", err)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_missing_environment_fails(self):
+        fake = self._fake(books=[self.BUCH])
+        code, out, err = self._starte("--upload", "--page-target", "book:977", env={})
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "Error: Set BOOKSTACK_URL, BOOKSTACK_TOKEN_ID, and "
+            "BOOKSTACK_TOKEN_SECRET environment variables.", err)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_publishes_page_and_creates_no_zip(self):
+        fake = self._fake(books=[self.BUCH])
+        code, out, err = self._starte("--upload", "--page-target", "book:977")
+        self.assertIsNone(code)
+        self.assertEqual(err, "")
+        self.assertEqual(
+            out,
+            "  Target: book 977\n"
+            "    Created: Seite A (ID 500)\n"
+            "  Page ID: 500\n"
+            "  Page URL: https://bookstack.example.test/books/testbuch/page/seite-a\n"
+            "Done.\n")
+        self.assertEqual([(a["method"], a["path"]) for a in fake.schreibende()],
+                         [("POST", "/api/pages")])
+        self.assertEqual(list(self.verz.glob("*.zip")), [])
+
+    def test_link_map_is_allowed(self):
+        fake = self._fake(books=[self.BUCH])
+        self._quelle("# Seite A\n\n[X](andere.md)\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977",
+                                      "--link-map", "andere.md = Anderes Buch")
+        self.assertIsNone(code)
+        schreibend = fake.schreibende()
+        self.assertEqual(len(schreibend), 1)
+        self.assertIn("/books/anderes-buch", schreibend[0]["payload"]["markdown"])
+
+    def test_not_found_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH])
+        code, out, err = self._starte("--upload", "--page-target", "book:1")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: Book 1 not found.", err)
+        self.assertEqual(fake.schreibende(), [])
+
+    def test_http_error_on_write_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH], fehler={("POST", "/api/pages"): 422})
+        code, out, err = self._starte("--upload", "--page-target", "book:977")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: 422", err)
+        # Nach dem fehlgeschlagenen POST folgt kein weiterer Schreibzugriff.
+        self.assertEqual([(a["method"], a["path"]) for a in fake.schreibende()],
+                         [("POST", "/api/pages")])
+
+    def test_book_mode_does_not_reach_new_code(self):
+        fake = self._fake()
+        self._quelle("# Testbuch\n\nEinleitung.\n\n## Abschnitt\n\nInhalt.\n")
+        with contextlib.ExitStack() as stack:
+            for name in ("parse_page_target", "read_single_page", "publish_single_page",
+                         "_main_einzelseite", "_build_single_page_heading_map"):
+                stack.enter_context(mock.patch.object(
+                    pub, name,
+                    side_effect=AssertionError(f"{name} darf im Buchmodus nicht laufen")))
+            code, out, err = self._starte("--output", str(self.verz / "x.zip"))
+        self.assertIsNone(code)
+        self.assertTrue((self.verz / "x.zip").is_file())
+        self.assertEqual(fake.aufrufe, [])
+
+
 if __name__ == "__main__":
     unittest.main()
