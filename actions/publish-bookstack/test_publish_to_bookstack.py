@@ -1399,5 +1399,118 @@ class SplitReadmeFrontmatterTests(unittest.TestCase):
         self.assertNotIn("entwurf", karte)
 
 
+def _parse(zeilen: list[str]) -> tuple[dict, str]:
+    """Parst Frontmatter-Zeilen; liefert (felder, stdout)."""
+    ausgabe = io.StringIO()
+    with contextlib.redirect_stdout(ausgabe):
+        felder = pub._parse_frontmatter(zeilen, "x.md")
+    return felder, ausgabe.getvalue()
+
+
+class ParseFrontmatterTests(unittest.TestCase):
+    def test_kb_example(self):
+        zeilen, _ = pub._split_frontmatter(KB_FRONTMATTER, "kb.md")
+        felder, ausgabe = _parse(zeilen)
+        self.assertEqual(ausgabe, "")
+        self.assertEqual(felder["title"],
+                         "Grafiken: Prozessablauf von der WinLine bis ins aurumX-Frontend")
+        self.assertEqual(felder["audience"], "Support, Implementierung, Administration")
+        self.assertEqual(felder["applies-to"], ["aurumX ERP-Connector", "aurumX Backend",
+                                                "aurumX Frontend", "mesonic WinLine"])
+        self.assertEqual(felder["updated"], "2026-11-27")
+
+    def test_quotes_are_removed(self):
+        felder, _ = _parse(['a: "x \\"y\\" \\\\ z"', "b: 'it''s'", 'c: "Ä: ö"'])
+        self.assertEqual(felder, {"a": 'x "y" \\ z', "b": "it's", "c": "Ä: ö"})
+
+    def test_unquoted_value_with_colon(self):
+        self.assertEqual(_parse(["audience: Support: Level 2"])[0],
+                         {"audience": "Support: Level 2"})
+
+    def test_list_without_indent_and_quoted_items(self):
+        felder, _ = _parse(["applies-to:", '- "A, B"', "- 'C'", "-   D  "])
+        self.assertEqual(felder, {"applies-to": ["A, B", "C", "D"]})
+
+    def test_list_key_without_items(self):
+        felder, ausgabe = _parse(["applies-to:", "updated: x"])
+        self.assertEqual((felder, ausgabe), ({"applies-to": [], "updated": "x"}, ""))
+
+    def test_empty_lines_and_comments_are_skipped(self):
+        felder, _ = _parse(["", "# Kommentar", "  # eingerueckt", "updated: x"])
+        self.assertEqual(felder, {"updated": "x"})
+
+    def test_inline_comment_is_kept(self):
+        self.assertEqual(_parse(["audience: A # B"])[0], {"audience": "A # B"})
+
+    def test_unsupported_tag_field_warns_and_is_dropped(self):
+        for zeilen in (["audience: [A, B]"], ["audience: |", "  Text"],
+                       ["applies-to:", "  sub: x"], ["audience: A", "- B"]):
+            with self.subTest(zeilen=zeilen):
+                felder, ausgabe = _parse(zeilen + ["updated: x"])
+                self.assertEqual(felder, {"updated": "x"})
+                self.assertIn("WARNUNG", ausgabe)
+                self.assertIn("x.md", ausgabe)
+                self.assertIn(zeilen[0].split(":")[0], ausgabe)
+
+    def test_unsupported_other_field_is_silent(self):
+        felder, ausgabe = _parse(["title: |", "  lang", "foo: [1]", "- lose", "updated: x"])
+        self.assertEqual((felder.get("updated"), "title" in felder, ausgabe), ("x", False, ""))
+
+    def test_duplicate_tag_field_last_wins_with_warning(self):
+        felder, ausgabe = _parse(["updated: 1", "updated: 2"])
+        self.assertEqual(felder, {"updated": "2"})
+        self.assertIn("WARNUNG", ausgabe)
+
+
+class FrontmatterTagsTests(unittest.TestCase):
+    def _tags(self, frontmatter: str) -> list[dict]:
+        zeilen, _ = pub._split_frontmatter(frontmatter, "x.md")
+        return pub._frontmatter_tags(pub._parse_frontmatter(zeilen, "x.md"))
+
+    def test_examples(self):
+        self.assertEqual(self._tags(KB_FRONTMATTER), KB_TAGS)
+        self.assertEqual(self._tags(EXT_FRONTMATTER), EXT_TAGS)
+
+    def test_split_respects_parentheses(self):
+        self.assertEqual(pub._split_tag_values("A (x, y), B"), ["A (x, y)", "B"])
+        self.assertEqual(pub._split_tag_values("A (x (y, z)), B"), ["A (x (y, z))", "B"])
+        self.assertEqual(pub._split_tag_values("A), B"), ["A)", "B"])
+
+    def test_trim_empty_and_duplicates(self):
+        self.assertEqual(pub._frontmatter_tags({"audience": " A, , A ,B "}),
+                         [{"name": "audience", "value": "A"},
+                          {"name": "audience", "value": "B"}])
+
+    def test_list_items_are_not_split(self):
+        self.assertEqual(pub._frontmatter_tags({"article-type": ["A, B"]}),
+                         [{"name": "article-type", "value": "A, B"}])
+
+    def test_updated_is_not_split(self):
+        self.assertEqual(pub._frontmatter_tags({"updated": "2026-11-27, 2026-11-28"}),
+                         [{"name": "updated", "value": "2026-11-27, 2026-11-28"}])
+
+    def test_fixed_order_and_other_fields_ignored(self):
+        felder = {"updated": "u", "title": "T", "description": "D", "foo": "f",
+                  "applies-to": ["p"], "audience": "a"}
+        self.assertEqual([t["name"] for t in pub._frontmatter_tags(felder)],
+                         ["audience", "applies-to", "updated"])
+
+    def test_long_value_is_not_truncated(self):
+        self.assertEqual(pub._frontmatter_tags({"updated": "x" * 250})[0]["value"], "x" * 250)
+
+    def test_read_frontmatter_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfad = Path(tmp) / "a.md"
+            pfad.write_text(KB_FRONTMATTER + "# A\n", encoding="utf-8")
+            self.assertEqual(pub.read_frontmatter_tags(str(pfad)), KB_TAGS)
+            pfad.write_text("# A\n", encoding="utf-8")
+            self.assertEqual(pub.read_frontmatter_tags(str(pfad)), [])
+            pfad.write_text("---\ntitle: T\n---\n# A\n", encoding="utf-8")
+            self.assertEqual(pub.read_frontmatter_tags(str(pfad)), [])
+            pfad.write_text("---\naudience: A\n# A\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                pub.read_frontmatter_tags(str(pfad))
+
+
 if __name__ == "__main__":
     unittest.main()

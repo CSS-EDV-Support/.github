@@ -134,6 +134,133 @@ def read_source_text(path: str) -> str:
     return _split_frontmatter(Path(path).read_text(encoding="utf-8"), path)[1]
 
 
+# Aus dem Frontmatter werden genau vier Felder zu BookStack-Tags (gleicher Name,
+# Reihenfolge = Tag-Reihenfolge). Alle anderen Felder (title, description, ...)
+# werden ignoriert. Getrennt wird nur bei Skalarwerten der ersten drei Felder.
+FRONTMATTER_TAG_FIELDS = ("audience", "article-type", "applies-to", "updated")
+FRONTMATTER_SPLIT_FIELDS = ("audience", "article-type", "applies-to")
+
+_FRONTMATTER_KEY_LINE = re.compile(r"([A-Za-z0-9_-]+):(.*)")
+_FRONTMATTER_LIST_LINE = re.compile(r"\s*-(?:\s+(.*))?")
+
+
+def _unquote(value: str) -> str:
+    """Entquotet einen YAML-Wert in "..." oder '...'; sonst unveraendert."""
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return re.sub(r'\\(["\\])', r"\1", value[1:-1])
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _parse_frontmatter(lines: list[str], source: str) -> dict[str, str | list[str]]:
+    """Liest eine kleine YAML-Teilmenge: 'schluessel: wert' und Blocklisten.
+
+    Kein vollstaendiger YAML-Parser. Nicht unterstuetzte Konstrukte (Flow-Listen,
+    Blockskalare, Verschachtelung, Zeilen ohne ':') machen das betroffene Feld
+    ungueltig: Es fehlt im Ergebnis, bei einem der Tag-Felder mit WARNUNG. Der
+    Block selbst wird in jedem Fall entfernt, nichts davon landet im Inhalt.
+    """
+    fields: dict[str, str | list[str]] = {}
+    seen: set[str] = set()
+    current: str | None = None
+
+    def invalid(key: str) -> None:
+        fields.pop(key, None)
+        if key in FRONTMATTER_TAG_FIELDS:
+            print(f"  WARNUNG: Frontmatter-Feld '{key}' in {source} nicht unterstuetzt, "
+                  "wird ignoriert.")
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key_match = _FRONTMATTER_KEY_LINE.fullmatch(line)
+        if key_match:
+            key, rest = key_match.group(1), key_match.group(2).strip()
+            if key in seen and key in FRONTMATTER_TAG_FIELDS:
+                print(f"  WARNUNG: Frontmatter-Feld '{key}' in {source} mehrfach angegeben, "
+                      "der letzte Wert gilt.")
+            seen.add(key)
+            if not rest:
+                fields[key] = []
+                current = key
+            elif rest[0] in "[{|>&*!":
+                invalid(key)
+                current = None
+            else:
+                fields[key] = _unquote(rest)
+                current = key
+            continue
+        list_match = _FRONTMATTER_LIST_LINE.fullmatch(line)
+        if list_match and current is not None and isinstance(fields.get(current), list):
+            fields[current].append(_unquote((list_match.group(1) or "").strip()))
+            continue
+        if current is not None:
+            invalid(current)
+            current = None
+    return fields
+
+
+def _split_tag_values(value: str) -> list[str]:
+    """Trennt einen Skalarwert an Kommas ausserhalb runder Klammern."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in value:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _frontmatter_tags(fields: dict[str, str | list[str]]) -> list[dict]:
+    """Leitet die BookStack-Tags aus den geparsten Feldern ab.
+
+    Feste Feldreihenfolge, darin die Reihenfolge der Werte. Werte werden
+    getrimmt, leere und doppelte (je Tag-Name) verworfen. Keine Laengenpruefung:
+    Werte ueber 191 Zeichen kuerzt BookStack selbst.
+    """
+    tags: list[dict] = []
+    for name in FRONTMATTER_TAG_FIELDS:
+        if name not in fields:
+            continue
+        value = fields[name]
+        if isinstance(value, list):
+            items = value
+        elif name in FRONTMATTER_SPLIT_FIELDS:
+            items = _split_tag_values(value)
+        else:
+            items = [value]
+        seen: set[str] = set()
+        for item in items:
+            item = item.strip()
+            if item and item not in seen:
+                seen.add(item)
+                tags.append({"name": name, "value": item})
+    return tags
+
+
+def read_frontmatter_tags(path: str) -> list[dict]:
+    """Liest die Tags aus dem Frontmatter einer Quelldatei.
+
+    [] ohne Frontmatter oder ohne Tag-Felder, sonst [{"name", "value"}, ...].
+    ValueError bei nicht geschlossenem Frontmatter. Warnungen des Parsers
+    erscheinen bei jedem Aufruf.
+    """
+    lines, _ = _split_frontmatter(Path(path).read_text(encoding="utf-8"), path)
+    if lines is None:
+        return []
+    return _frontmatter_tags(_parse_frontmatter(lines, path))
+
+
 def split_readme_into_sections(readme_path: str) -> tuple[str, str, list[dict]]:
     """Split README.md by H2 headings. Returns (book_name, description, sections)."""
     content = read_source_text(readme_path)
