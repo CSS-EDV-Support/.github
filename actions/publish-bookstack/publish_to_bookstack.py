@@ -102,9 +102,41 @@ def _description_to_html(description: str) -> str:
 BOOKSTACK_IGNORE_BELOW_MARKER = "<!-- bookstack:ignore-below -->"
 
 
+# YAML-Frontmatter am Dateianfang (--- ... ---) ist Metadaten, kein Inhalt. Er
+# wird beim Lesen jeder Markdown-Quelle als Allererstes entfernt, noch vor dem
+# Abschneiden am 'ignore-below'-Marker und vor jeder Aufteilung in Abschnitte.
+# So landet er weder in der Buchbeschreibung noch auf einer Seite und stoert
+# auch den Anker-Abgleich fuer Querbuch-Links nicht. Dateien ohne Frontmatter
+# bleiben unveraendert.
+
+def _split_frontmatter(text: str, source: str) -> tuple[list[str] | None, str]:
+    """Trennt ein YAML-Frontmatter vom Text ab.
+
+    Liefert (zeilen_zwischen_den_trennern, rest) oder (None, text), wenn die erste
+    Zeile kein '---' ist (nachgestellte Leerzeichen erlaubt; eine BOM davor wird
+    nur dann uebergangen, wenn Frontmatter folgt). Das Ende ist die naechste Zeile
+    '---' oder '...'. Fehlt sie, wird ValueError geworfen: Ein Block, dessen Ende
+    unbekannt ist, darf nie als Inhalt veroeffentlicht werden.
+    """
+    lines = text.split("\n")
+    if lines[0].removeprefix("﻿").rstrip() != "---":
+        return None, text
+    for end in range(1, len(lines)):
+        if lines[end].rstrip() in ("---", "..."):
+            return lines[1:end], "\n".join(lines[end + 1:])
+    raise ValueError(
+        f"YAML frontmatter in {source} is not closed (missing '---' or '...')."
+    )
+
+
+def read_source_text(path: str) -> str:
+    """Liest eine Markdown-Quelle (UTF-8) ohne YAML-Frontmatter."""
+    return _split_frontmatter(Path(path).read_text(encoding="utf-8"), path)[1]
+
+
 def split_readme_into_sections(readme_path: str) -> tuple[str, str, list[dict]]:
     """Split README.md by H2 headings. Returns (book_name, description, sections)."""
-    content = Path(readme_path).read_text(encoding="utf-8")
+    content = read_source_text(readme_path)
     # Alles ab dem 'ignore-below'-Marker abschneiden (bleibt in der Quelldatei).
     content = content.split(BOOKSTACK_IGNORE_BELOW_MARKER, 1)[0]
     lines = content.split("\n")
@@ -1280,11 +1312,12 @@ def parse_page_target(text: str) -> tuple[str, int]:
 def read_single_page(path: str) -> tuple[str, str]:
     """Liest eine Quelldatei als Einzelseite. Gibt (seitenname, markdown) zurueck.
 
-    Alles ab dem 'ignore-below'-Marker wird abgeschnitten. Die erste Zeile mit
-    '# ' liefert den Seitennamen und wird aus dem Markdown entfernt; ohne H1
-    dient der Dateiname (ohne Endung) als Seitenname.
+    Ein YAML-Frontmatter am Dateianfang wird entfernt (ValueError, wenn es nicht
+    geschlossen ist). Alles ab dem 'ignore-below'-Marker wird abgeschnitten. Die
+    erste Zeile mit '# ' liefert den Seitennamen und wird aus dem Markdown
+    entfernt; ohne H1 dient der Dateiname (ohne Endung) als Seitenname.
     """
-    content = Path(path).read_text(encoding="utf-8")
+    content = read_source_text(path)
     content = content.split(BOOKSTACK_IGNORE_BELOW_MARKER, 1)[0]
     lines = content.split("\n")
 

@@ -43,6 +43,49 @@ PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
 
+# Frontmatter der beiden Praxisbeispiele (Repo AurumX-ERPConnectors, Stand 27.11.2026).
+KB_FRONTMATTER = (
+    "---\n"
+    'title: "Grafiken: Prozessablauf von der WinLine bis ins aurumX-Frontend"\n'
+    'description: "Beschreibt, wie Grafiken aus mesonic WinLine über den aurumX '
+    'ERP-Connector und das aurumX-Backend ins Frontend gelangen."\n'
+    "article-type: Konzept, Konfiguration, Problembehandlung\n"
+    "audience: Support, Implementierung, Administration\n"
+    "applies-to:\n"
+    "  - aurumX ERP-Connector\n"
+    "  - aurumX Backend\n"
+    "  - aurumX Frontend\n"
+    "  - mesonic WinLine\n"
+    "updated: 2026-11-27\n"
+    "---\n"
+)
+EXT_FRONTMATTER = (
+    "---\n"
+    'title: "Bilder im aurumX-Portal: So gelangen Ihre Grafiken aus der WinLine ins Portal"\n'
+    'description: "Anwenderhilfe: Wie Bilder für Konten und Artikel ins aurumX-Portal kommen."\n'
+    "audience: Anwenderinnen und Anwender (WinLine, aurumX Backend, aurumX Portal)\n"
+    "updated: 2026-11-27\n"
+    "---\n"
+)
+KB_TAGS = [
+    {"name": "audience", "value": "Support"},
+    {"name": "audience", "value": "Implementierung"},
+    {"name": "audience", "value": "Administration"},
+    {"name": "article-type", "value": "Konzept"},
+    {"name": "article-type", "value": "Konfiguration"},
+    {"name": "article-type", "value": "Problembehandlung"},
+    {"name": "applies-to", "value": "aurumX ERP-Connector"},
+    {"name": "applies-to", "value": "aurumX Backend"},
+    {"name": "applies-to", "value": "aurumX Frontend"},
+    {"name": "applies-to", "value": "mesonic WinLine"},
+    {"name": "updated", "value": "2026-11-27"},
+]
+EXT_TAGS = [
+    {"name": "audience",
+     "value": "Anwenderinnen und Anwender (WinLine, aurumX Backend, aurumX Portal)"},
+    {"name": "updated", "value": "2026-11-27"},
+]
+
 
 class HeadingSlugTests(unittest.TestCase):
     def test_matches_github_for_plain_heading(self):
@@ -434,6 +477,22 @@ class ReadSinglePageTests(unittest.TestCase):
     def test_h1_below_ignore_marker_is_not_used(self):
         name, _ = self._lesen("y.md", "Text\n<!-- bookstack:ignore-below -->\n# Spät\n")
         self.assertEqual(name, "y")
+
+    def test_frontmatter_is_not_in_markdown(self):
+        self.assertEqual(
+            self._lesen("seite.md", KB_FRONTMATTER + "\n# Grafiken\n\n**Gilt für:** x\n"),
+            ("Grafiken", "**Gilt für:** x"))
+
+    def test_frontmatter_with_crlf_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfad = Path(tmp) / "seite.md"
+            pfad.write_bytes((EXT_FRONTMATTER + "# Bilder\n\nText\n")
+                             .replace("\n", "\r\n").encode("utf-8"))
+            self.assertEqual(pub.read_single_page(str(pfad)), ("Bilder", "Text"))
+
+    def test_unclosed_frontmatter_raises(self):
+        with self.assertRaises(ValueError):
+            self._lesen("seite.md", "---\ntitle: x\n# A\nText\n")
 
 
 class SinglePageHeadingMapTests(unittest.TestCase):
@@ -1275,6 +1334,69 @@ class CrossBookLinkTests(unittest.TestCase):
                 {"docs/ziel.md": "MESO Zielbuch"}, "https://bs", {"Authorization": "x"}, self.root)
         self.assertEqual(pub._rewrite_cross_book_links("[x](ziel.md#suchindex)", targets),
                          "[x](/books/meso-zielbuch/page/betrieb#bkmrk-suchindex)")
+
+
+class SplitFrontmatterTests(unittest.TestCase):
+    def test_without_frontmatter_text_is_unchanged(self):
+        text = "# Titel\n\nText\n---\nmehr\n"
+        self.assertEqual(pub._split_frontmatter(text, "x.md"), (None, text))
+
+    def test_frontmatter_is_removed(self):
+        self.assertEqual(pub._split_frontmatter("---\na: 1\nb: 2\n---\n# T\n", "x.md"),
+                         (["a: 1", "b: 2"], "# T\n"))
+
+    def test_dots_close_frontmatter(self):
+        self.assertEqual(pub._split_frontmatter("---\na: 1\n...\nRest", "x.md"),
+                         (["a: 1"], "Rest"))
+
+    def test_trailing_whitespace_on_delimiters(self):
+        self.assertEqual(pub._split_frontmatter("---  \na: 1\n---\t\nRest", "x.md"),
+                         (["a: 1"], "Rest"))
+
+    def test_empty_block_is_removed(self):
+        self.assertEqual(pub._split_frontmatter("---\n---\n# T", "x.md"), ([], "# T"))
+
+    def test_later_horizontal_rule_is_kept(self):
+        _, rest = pub._split_frontmatter("---\na: 1\n---\nText\n\n---\n\nmehr", "x.md")
+        self.assertEqual(rest, "Text\n\n---\n\nmehr")
+
+    def test_bom_before_frontmatter_is_removed(self):
+        self.assertEqual(pub._split_frontmatter("﻿---\na: 1\n---\nRest", "x.md"),
+                         (["a: 1"], "Rest"))
+
+    def test_bom_without_frontmatter_is_kept(self):
+        self.assertEqual(pub._split_frontmatter("﻿# T", "x.md"), (None, "﻿# T"))
+
+    def test_frontmatter_must_start_on_first_line(self):
+        text = "\n---\na: 1\n---\n"
+        self.assertEqual(pub._split_frontmatter(text, "x.md"), (None, text))
+
+    def test_unclosed_frontmatter_raises(self):
+        with self.assertRaisesRegex(ValueError, r"YAML frontmatter in x\.md is not closed"):
+            pub._split_frontmatter("---\na: 1\n# T\n", "x.md")
+
+
+class SplitReadmeFrontmatterTests(unittest.TestCase):
+    def _datei(self, inhalt: str) -> str:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pfad = Path(tmp.name) / "README.md"
+        pfad.write_text(inhalt, encoding="utf-8")
+        return str(pfad)
+
+    def test_frontmatter_not_in_book_description(self):
+        name, beschreibung, abschnitte = pub.split_readme_into_sections(
+            self._datei(KB_FRONTMATTER + "\n# Buch\n\nIntro\n\n## Teil\nText\n"))
+        self.assertEqual((name, beschreibung), ("Buch", "Intro"))
+        self.assertEqual(abschnitte, [{"title": "Teil", "content": "Text"}])
+
+    def test_heading_map_ignores_frontmatter(self):
+        rumpf = "# Buch\n\n## Betrieb\n\n### Suchindex\n\nText\n"
+        # Ein YAML-Kommentar der Form '## ...' waere ohne Entfernen ein eigener Abschnitt.
+        frontmatter = KB_FRONTMATTER.replace("updated:", "## Entwurf\nupdated:")
+        karte = pub._load_heading_map_of_file(Path(self._datei(frontmatter + rumpf)))
+        self.assertEqual(karte, pub._load_heading_map_of_file(Path(self._datei(rumpf))))
+        self.assertNotIn("entwurf", karte)
 
 
 if __name__ == "__main__":
