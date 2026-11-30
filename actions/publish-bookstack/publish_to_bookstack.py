@@ -1532,24 +1532,35 @@ def _find_page_in_target(pages: list[dict], name: str,
 
 def create_single_page(base_url: str, headers: dict, name: str, markdown: str,
                        book_id: int | None = None,
-                       chapter_id: int | None = None) -> dict:
+                       chapter_id: int | None = None,
+                       tags: list[dict] | None = None) -> dict:
     """Legt eine Einzelseite an, im Kapitel (chapter_id) oder sonst direkt im Buch.
 
-    Die Nutzlast enthaelt bewusst weder priority noch tags und je nach Ziel nur
-    chapter_id oder book_id; chapter_id hat Vorrang.
+    Die Nutzlast enthaelt bewusst keine priority und je nach Ziel nur chapter_id
+    oder book_id; chapter_id hat Vorrang. tags werden nur bei nicht leerer Liste
+    gesendet.
     """
     url = urljoin(base_url, "/api/pages")
     payload = ({"chapter_id": chapter_id} if chapter_id is not None
                else {"book_id": book_id})
     payload.update({"name": name, "markdown": markdown})
+    if tags:
+        payload["tags"] = tags
     return _api_json("POST", url, headers, payload)
 
 
 def update_single_page(base_url: str, headers: dict, page_id: int,
-                       name: str, markdown: str) -> dict:
-    """Aktualisiert Name und Inhalt einer Einzelseite; priority und tags bleiben unberuehrt."""
+                       name: str, markdown: str,
+                       tags: list[dict] | None = None) -> dict:
+    """Aktualisiert Name und Inhalt einer Einzelseite; die priority bleibt unberuehrt.
+
+    Ohne tags (None oder leer) fehlt der Schluessel in der Anfrage, und BookStack
+    laesst die Tags der Seite stehen. Mit tags ersetzt die Liste alle Tags.
+    """
     url = urljoin(base_url, f"/api/pages/{page_id}")
     payload = {"name": name, "markdown": markdown}
+    if tags:
+        payload["tags"] = tags
     return _api_json("PUT", url, headers, payload)
 
 
@@ -1564,10 +1575,17 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
     Gibt {"id", "slug", "url"}
     zurueck, die URL relativ als /books/<buch-slug>/page/<seiten-slug>. Wirft
     ValueError bei <!-- bookstack:ignore --> oder Seitenname 'Inhaltsverzeichnis'
-    (vor jedem API-Aufruf) und LookupError bei fehlendem Buch/Kapitel oder
-    mehrdeutiger Zielseite; HTTPError wird durchgereicht.
+    (vor jedem API-Aufruf), ebenso bei nicht geschlossenem YAML-Frontmatter, und
+    LookupError bei fehlendem Buch/Kapitel oder mehrdeutiger Zielseite;
+    HTTPError wird durchgereicht.
+
+    Die Tags kommen aus dem Frontmatter der Quelldatei. Das erste Schreiben der
+    Seite sendet sie mit (ersetzt alle Tags der Seite), sofern mindestens einer
+    entsteht; sonst bleiben die Tags der Seite unveraendert. Das zweite PUT
+    (Links umschreiben) sendet keine Tags.
     """
     name, markdown = read_single_page(source_path)
+    tags = read_frontmatter_tags(source_path)
 
     # Der Einzelseiten-Modus kennt weder ignorierte Abschnitte noch ein Inhaltsverzeichnis.
     if BOOKSTACK_IGNORE_MARKER in markdown:
@@ -1604,12 +1622,15 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
     pages = get_pages_in_book(base_url, headers, book_id)
     existing = _find_page_in_target(pages, name, chapter_id)
     if existing is not None:
-        page = update_single_page(base_url, headers, existing["id"], name, markdown)
+        page = update_single_page(base_url, headers, existing["id"], name, markdown,
+                                  tags=tags)
         print(f"    Updated: {name} (ID {page['id']})")
     else:
         page = create_single_page(base_url, headers, name, markdown,
-                                  book_id=book_id, chapter_id=chapter_id)
+                                  book_id=book_id, chapter_id=chapter_id, tags=tags)
         print(f"    Created: {name} (ID {page['id']})")
+    if tags:
+        print(f"    Tags: {len(tags)} from frontmatter")
 
     # Zweiter Durchgang nach dem Muster von Step 5 in publish_to_bookstack, fuer genau
     # eine Seite: Bilder und Dateien brauchen die Seiten-ID (uploaded_to), die es erst
@@ -1716,8 +1737,13 @@ def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
         if candidate.is_file():
             link_map_raw = candidate.read_text(encoding="utf-8")
     link_map = _parse_link_map(link_map_raw)
-    link_targets = (_resolve_link_map_targets(link_map, base_url, headers, Path.cwd())
-                    if link_map else None)
+    # Eine Link-Map-Datei mit nicht geschlossenem Frontmatter bricht den Lauf ab.
+    try:
+        link_targets = (_resolve_link_map_targets(link_map, base_url, headers, Path.cwd())
+                        if link_map else None)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     unresolved: list[str] = []
 
     # 6. Veroeffentlichen.

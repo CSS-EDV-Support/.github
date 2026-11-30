@@ -777,6 +777,19 @@ class SinglePageWriteTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(schreibend[0]["payload"], {"name": "Seite A", "markdown": "Neu"})
         self.assertEqual(ergebnis["id"], 12)
 
+    def test_create_and_update_send_tags(self):
+        fake = self._fake()
+        tags = [{"name": "updated", "value": "2026-11-27"}]
+        pub.create_single_page("https://bs", {}, "A", "T", book_id=977, tags=tags)
+        pub.update_single_page("https://bs", {}, 12, "A", "T", tags=tags)
+        self.assertEqual([a["payload"]["tags"] for a in fake.schreibende()], [tags, tags])
+
+    def test_empty_tags_are_not_sent(self):
+        fake = self._fake()
+        pub.create_single_page("https://bs", {}, "A", "T", book_id=977, tags=[])
+        pub.update_single_page("https://bs", {}, 12, "A", "T", tags=[])
+        self.assertEqual(["tags" in a["payload"] for a in fake.schreibende()], [False, False])
+
 
 class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
     BUCH = {"id": 977, "slug": "testbuch"}
@@ -922,6 +935,36 @@ class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(len(schreibend), 1)
         self.assertEqual(schreibend[0]["payload"]["markdown"], "Text")
 
+    def test_frontmatter_becomes_tags_on_new_page(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle(KB_FRONTMATTER + "# Seite A\n\nText\n"),
+                              ("book", 977))
+        nutzlast = fake.schreibende()[0]["payload"]
+        self.assertEqual(nutzlast["markdown"], "Text")
+        self.assertEqual(nutzlast["tags"], KB_TAGS)
+        self.assertIn("    Tags: 11 from frontmatter\n", self.ausgabe)
+
+    def test_frontmatter_becomes_tags_on_update(self):
+        fake = self._fake(books=[self.BUCH], pages=[self.SEITE_A])
+        self._veroeffentliche(self._quelle(EXT_FRONTMATTER + "# Seite A\n\nText\n"),
+                              ("book", 977))
+        schreibend = fake.schreibende()
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["payload"]["tags"]),
+                         ("PUT", EXT_TAGS))
+
+    def test_frontmatter_without_tag_fields_sends_no_tags(self):
+        fake = self._fake(books=[self.BUCH], pages=[self.SEITE_A])
+        self._veroeffentliche(self._quelle("---\ntitle: T\n---\n# Seite A\n\nText\n"),
+                              ("book", 977))
+        self.assertEqual(fake.schreibende()[0]["payload"], {"name": "Seite A", "markdown": "Text"})
+        self.assertNotIn("Tags:", self.ausgabe)
+
+    def test_unclosed_frontmatter_raises_before_api(self):
+        fake = self._fake(books=[self.BUCH])
+        with self.assertRaises(ValueError):
+            self._veroeffentliche(self._quelle("---\naudience: A\n# Seite A\n"), ("book", 977))
+        self.assertEqual(fake.aufrufe, [])
+
 
 class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCase):
     """Zweiter Durchgang von publish_single_page: Bilder, Dateien, Sprungmarken."""
@@ -1022,6 +1065,13 @@ class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCa
         self.assertIn("![B](/uploads/images/gallery/neu.png)", markdown)
         self.assertIn("[Muster](/attachments/31)", markdown)
         self.assertIn("[hin](#bkmrk-teil)", markdown)
+
+    def test_second_put_sends_no_tags(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle(
+            KB_FRONTMATTER + "# Seite A\n\n## Überblick\n\n[hin](#überblick)\n"))
+        zugriffe = self._seitenzugriffe(fake)
+        self.assertEqual(["tags" in a["payload"] for a in zugriffe], [True, False])
 
 
 # Gültige Zugangsdaten für main(); der Host ist ein reservierter Testname (.test), nie echt.
@@ -1175,6 +1225,27 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
             "[Y](/books/anderes-buch-x7a)")
         self.assertIn("Anker im Zielbuch nicht gefunden, Link zeigt auf den Buchanfang: "
                       "andere.md#gibt-es-nicht", out)
+
+    def test_unclosed_frontmatter_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH])
+        self._quelle("---\naudience: A\n# Seite A\n\nText\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: YAML frontmatter in README.md is not closed", err)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_unclosed_frontmatter_in_linked_file_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH])
+        (self.verz / "andere.md").write_text("---\ntitle: x\n# Anderes Buch\n",
+                                             encoding="utf-8")
+        self._quelle("# Seite A\n\n[X](andere.md#a)\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977",
+                                      "--link-map", "andere.md = Anderes Buch")
+        self.assertEqual(code, 1)
+        # _resolve_link_map_targets uebergibt Path.cwd() / "andere.md", also einen absoluten Pfad.
+        self.assertIn("Error: YAML frontmatter in ", err)
+        self.assertIn("andere.md is not closed", err)
+        self.assertEqual(fake.schreibende(), [])
 
     def test_not_found_exits_with_1(self):
         fake = self._fake(books=[self.BUCH])
