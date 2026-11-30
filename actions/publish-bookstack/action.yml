@@ -45,6 +45,10 @@ inputs:
       anchors fall back to the book URL and are logged as a warning.
     required: false
     default: ''
+  page-target:
+    description: 'Einzelseiten-Modus: Ziel als book:<id> oder chapter:<id> (leer = Buchmodus)'
+    required: false
+    default: ''
   bookstack-url:
     description: 'BookStack instance URL'
     required: true
@@ -114,15 +118,20 @@ runs:
           ARGS+=("--link-map" "$LINK_MAP_FILE")
         fi
 
+        if [ -n "${{ inputs.page-target }}" ]; then
+          ARGS+=("--page-target" "${{ inputs.page-target }}")
+        fi
+
         if [ "${{ inputs.upload }}" = "true" ]; then
           ARGS+=("--upload")
         fi
 
         python "${{ github.action_path }}/publish_to_bookstack.py" "${ARGS[@]}"
 
-        echo "zip-path=bookstack-import.zip" >> "$GITHUB_OUTPUT"
+        if [ -z "${{ inputs.page-target }}" ]; then echo "zip-path=bookstack-import.zip" >> "$GITHUB_OUTPUT"; fi
 
     - name: Upload ZIP artifact
+      if: inputs.page-target == ''
       uses: actions/upload-artifact@v6
       with:
         name: bookstack-import

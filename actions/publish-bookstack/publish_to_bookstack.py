@@ -1260,6 +1260,331 @@ def publish_to_bookstack(
 
 
 # ---------------------------------------------------------------------------
+# Einzelseiten-Modus
+# ---------------------------------------------------------------------------
+
+def parse_page_target(text: str) -> tuple[str, int]:
+    """Zerlegt --page-target ('book:<id>' oder 'chapter:<id>') in (art, id).
+
+    Wirft ValueError mit dem ungekuerzten Originalwert, wenn das Format nicht
+    passt. [0-9] statt \\d, damit keine Unicode-Ziffern durchgehen.
+    """
+    treffer = re.fullmatch(r"(book|chapter):([0-9]+)", text.strip())
+    if not treffer:
+        raise ValueError(
+            f"Invalid --page-target '{text}': expected book:<id> or chapter:<id>"
+        )
+    return treffer.group(1), int(treffer.group(2))
+
+
+def read_single_page(path: str) -> tuple[str, str]:
+    """Liest eine Quelldatei als Einzelseite. Gibt (seitenname, markdown) zurueck.
+
+    Alles ab dem 'ignore-below'-Marker wird abgeschnitten. Die erste Zeile mit
+    '# ' liefert den Seitennamen und wird aus dem Markdown entfernt; ohne H1
+    dient der Dateiname (ohne Endung) als Seitenname.
+    """
+    content = Path(path).read_text(encoding="utf-8")
+    content = content.split(BOOKSTACK_IGNORE_BELOW_MARKER, 1)[0]
+    lines = content.split("\n")
+
+    name = Path(path).stem
+    for i, line in enumerate(lines):
+        if line.startswith("# "):
+            name = line[2:].strip()
+            del lines[i]
+            break
+
+    return name, "\n".join(lines).strip()
+
+
+def _build_single_page_heading_map(name: str, markdown: str) -> dict[str, dict]:
+    """Sprungmarken-Karte fuer genau eine Seite, Format wie _build_heading_page_map.
+
+    Liefert {github_slug: {"page": name, "anchor": bkmrk-id | None}}. Der Seitenname
+    steht ohne Anker darin; H2-H6 (die H1 ist der Seitenname und fehlt im Markdown)
+    bekommen ihre IDs in Dokumentreihenfolge aus einem gemeinsamen used_ids-Set.
+    """
+    heading_map: dict[str, dict] = {_heading_slug(name): {"page": name, "anchor": None}}
+    used_ids: set[str] = set()
+    for m in re.finditer(r'^#{2,6}\s+(.+)$', markdown, re.MULTILINE):
+        heading_text = m.group(1).strip()
+        heading_map[_heading_slug(heading_text)] = {
+            "page": name,
+            "anchor": _bookstack_anchor_id(heading_text, used_ids),
+        }
+    return heading_map
+
+
+def get_book(base_url: str, headers: dict, book_id: int) -> dict | None:
+    """Liest ein Buch per ID. Gibt None zurueck, wenn es nicht existiert (HTTP 404)."""
+    url = urljoin(base_url, f"/api/books/{book_id}")
+    try:
+        return _api_request("GET", url, headers)
+    except HTTPError as fehler:
+        if fehler.code == 404:
+            return None
+        raise
+
+
+def get_chapter(base_url: str, headers: dict, chapter_id: int) -> dict | None:
+    """Liest ein Kapitel per ID. Gibt None zurueck, wenn es nicht existiert (HTTP 404)."""
+    url = urljoin(base_url, f"/api/chapters/{chapter_id}")
+    try:
+        return _api_request("GET", url, headers)
+    except HTTPError as fehler:
+        if fehler.code == 404:
+            return None
+        raise
+
+
+def get_pages_in_book(base_url: str, headers: dict, book_id: int) -> list[dict]:
+    """Liest die Seiten eines Buchs, mit Filter auf dem Server.
+
+    Der Serverfilter kann ignoriert werden; deshalb wird lokal nochmals auf
+    book_id geprueft, damit nie Seiten fremder Buecher zurueckkommen.
+    """
+    url = urljoin(base_url, f"/api/pages?filter[book_id]={book_id}")
+    return [p for p in _api_get_all(url, headers) if p.get("book_id") == book_id]
+
+
+def _find_page_in_target(pages: list[dict], name: str,
+                         chapter_id: int | None) -> dict | None:
+    """Sucht die Zielseite anhand des Namens im Buch (chapter_id None) oder Kapitel.
+
+    Bei Buchziel zaehlen nur Seiten ohne Kapitel (chapter_id None oder 0). Gibt None
+    zurueck, wenn nichts passt; wirft LookupError bei mehreren Treffern.
+    """
+    treffer = [
+        p for p in pages
+        if p.get("name") == name
+        and (p.get("chapter_id") == chapter_id if chapter_id is not None
+             else not p.get("chapter_id"))
+    ]
+    if len(treffer) > 1:
+        ids = ", ".join(str(p["id"]) for p in treffer)
+        raise LookupError(
+            f"Multiple pages named '{name}' found in target (IDs {ids}), "
+            "cannot decide which to update."
+        )
+    return treffer[0] if treffer else None
+
+
+def create_single_page(base_url: str, headers: dict, name: str, markdown: str,
+                       book_id: int | None = None,
+                       chapter_id: int | None = None) -> dict:
+    """Legt eine Einzelseite an, im Kapitel (chapter_id) oder sonst direkt im Buch.
+
+    Die Nutzlast enthaelt bewusst weder priority noch tags und je nach Ziel nur
+    chapter_id oder book_id; chapter_id hat Vorrang.
+    """
+    url = urljoin(base_url, "/api/pages")
+    payload = ({"chapter_id": chapter_id} if chapter_id is not None
+               else {"book_id": book_id})
+    payload.update({"name": name, "markdown": markdown})
+    return _api_json("POST", url, headers, payload)
+
+
+def update_single_page(base_url: str, headers: dict, page_id: int,
+                       name: str, markdown: str) -> dict:
+    """Aktualisiert Name und Inhalt einer Einzelseite; priority und tags bleiben unberuehrt."""
+    url = urljoin(base_url, f"/api/pages/{page_id}")
+    payload = {"name": name, "markdown": markdown}
+    return _api_json("PUT", url, headers, payload)
+
+
+def publish_single_page(base_url: str, headers: dict, source_path: str,
+                        target: tuple[str, int],
+                        link_targets: dict[str, dict | str] | None = None,
+                        unresolved: list[str] | None = None) -> dict:
+    """Veroeffentlicht eine Quelldatei als Einzelseite in einem Buch oder Kapitel.
+
+    target ist (art, id) wie von parse_page_target. link_targets kommt aus
+    _resolve_link_map_targets; nicht aufloesbare Anker landen in unresolved.
+    Gibt {"id", "slug", "url"}
+    zurueck, die URL relativ als /books/<buch-slug>/page/<seiten-slug>. Wirft
+    ValueError bei <!-- bookstack:ignore --> oder Seitenname 'Inhaltsverzeichnis'
+    (vor jedem API-Aufruf) und LookupError bei fehlendem Buch/Kapitel oder
+    mehrdeutiger Zielseite; HTTPError wird durchgereicht.
+    """
+    name, markdown = read_single_page(source_path)
+
+    # Der Einzelseiten-Modus kennt weder ignorierte Abschnitte noch ein Inhaltsverzeichnis.
+    if BOOKSTACK_IGNORE_MARKER in markdown:
+        raise ValueError(
+            f"{BOOKSTACK_IGNORE_MARKER} is not supported in single-page mode ({source_path})."
+        )
+    if name == "Inhaltsverzeichnis":
+        raise ValueError(
+            f"Page name 'Inhaltsverzeichnis' is not supported in single-page mode ({source_path})."
+        )
+
+    if link_targets:
+        markdown = _rewrite_cross_book_links(markdown, link_targets, unresolved)
+
+    # Ziel aufloesen; beim Kapitel kommt das Buch (und damit sein Slug) aus dem Kapitel.
+    art, ziel_id = target
+    if art == "chapter":
+        chapter = get_chapter(base_url, headers, ziel_id)
+        if chapter is None:
+            raise LookupError(f"Chapter {ziel_id} not found.")
+        book_id = chapter["book_id"]
+        chapter_id = ziel_id
+    else:
+        book_id = ziel_id
+        chapter_id = None
+    book = get_book(base_url, headers, book_id)
+    if book is None:
+        raise LookupError(f"Book {book_id} not found.")
+    if chapter_id is not None:
+        print(f"  Target: chapter {chapter_id} (book {book_id})")
+    else:
+        print(f"  Target: book {book_id}")
+
+    pages = get_pages_in_book(base_url, headers, book_id)
+    existing = _find_page_in_target(pages, name, chapter_id)
+    if existing is not None:
+        page = update_single_page(base_url, headers, existing["id"], name, markdown)
+        print(f"    Updated: {name} (ID {page['id']})")
+    else:
+        page = create_single_page(base_url, headers, name, markdown,
+                                  book_id=book_id, chapter_id=chapter_id)
+        print(f"    Created: {name} (ID {page['id']})")
+
+    # Zweiter Durchgang nach dem Muster von Step 5 in publish_to_bookstack, fuer genau
+    # eine Seite: Bilder und Dateien brauchen die Seiten-ID (uploaded_to), die es erst
+    # nach dem Schreiben gibt. Alle Umschreibungen laufen in einem Durchgang, damit
+    # hoechstens ein weiteres PUT noetig ist.
+    abschnitte = [{"title": name, "content": markdown}]
+    quellverzeichnis = Path(source_path).resolve().parent
+
+    bild_urls: dict[str, str] = {}
+    bilder = _collect_local_images(abschnitte, quellverzeichnis)
+    if bilder:
+        vorhandene = get_gallery_images(base_url, headers)
+        for src, eintrag in bilder.items():
+            bild_urls[src] = upsert_gallery_image(
+                base_url, headers, page["id"], eintrag["name"],
+                eintrag["bytes"], eintrag["mime"], vorhandene,
+            )
+
+    datei_urls: dict[str, str] = {}
+    dateien = _collect_local_attachments(abschnitte, quellverzeichnis)
+    if dateien:
+        anhaenge = get_page_attachments(base_url, headers, page["id"])
+        for src, eintrag in dateien.items():
+            ergebnis = upsert_attachment(
+                base_url, headers, page["id"], eintrag["name"], eintrag["bytes"],
+                eintrag["name"], anhaenge,
+            )
+            datei_urls[src] = f"/attachments/{ergebnis['id']}"
+
+    umgeschrieben = _strip_html_anchors(markdown)
+    umgeschrieben = _rewrite_image_links(umgeschrieben, bild_urls)
+    umgeschrieben = _rewrite_file_links(umgeschrieben, datei_urls)
+    umgeschrieben = _rewrite_internal_links(
+        umgeschrieben, name, _build_single_page_heading_map(name, markdown),
+        {name: page["slug"]}, book["slug"],
+    )
+    if umgeschrieben != markdown:
+        update_single_page(base_url, headers, page["id"], name, umgeschrieben)
+
+    return {
+        "id": page["id"],
+        "slug": page["slug"],
+        "url": f"/books/{book['slug']}/page/{page['slug']}",
+    }
+
+
+def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
+    """Einzelseiten-Modus von main(): veroeffentlicht readme_path als eine Seite.
+
+    Alle Pruefungen laufen vor dem ersten API-Aufruf und enden mit Exit 1. --output
+    bleibt bewusst ohne Wirkung; es wird weder geprueft noch eine Datei erzeugt.
+    """
+    # 1. Optionen des Buchmodus sind mit --page-target nicht vertraeglich.
+    unvertraeglich = [
+        option for option, wert in (
+            ("--book-name", args.book_name),
+            ("--product-tag", args.product_tag),
+            ("--instance-id", args.instance_id),
+            ("--collection", args.collection),
+            ("--collection-name", args.collection_name),
+            ("--collection-target-page", args.collection_target_page),
+        ) if wert is not None
+    ]
+    if unvertraeglich:
+        print(
+            f"Error: --page-target cannot be combined with {', '.join(unvertraeglich)}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # 2. Ziel zerlegen.
+    try:
+        target = parse_page_target(args.page_target)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # 3. Ohne --upload gibt es im Einzelseiten-Modus nichts zu tun.
+    if not args.upload:
+        print("Error: --page-target requires --upload.", file=sys.stderr)
+        sys.exit(1)
+
+    # 4. Zugangsdaten wie im Buchmodus.
+    base_url = os.environ.get("BOOKSTACK_URL", "").rstrip("/")
+    token_id = os.environ.get("BOOKSTACK_TOKEN_ID", "")
+    token_secret = os.environ.get("BOOKSTACK_TOKEN_SECRET", "")
+
+    if not all([base_url, token_id, token_secret]):
+        print(
+            "Error: Set BOOKSTACK_URL, BOOKSTACK_TOKEN_ID, and "
+            "BOOKSTACK_TOKEN_SECRET environment variables.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    headers = _api_headers(token_id, token_secret, args.user_agent)
+
+    # 5. Link-Map wie im Buchmodus (Datei oder Inline-Text). Der Modus laedt immer
+    # hoch, also echte Buch- und Seiten-Slugs per API; die link-map-Pfade sind
+    # relativ zum Arbeitsverzeichnis (Repo-Wurzel).
+    link_map_raw = args.link_map or ""
+    if link_map_raw:
+        candidate = Path(link_map_raw)
+        if candidate.is_file():
+            link_map_raw = candidate.read_text(encoding="utf-8")
+    link_map = _parse_link_map(link_map_raw)
+    link_targets = (_resolve_link_map_targets(link_map, base_url, headers, Path.cwd())
+                    if link_map else None)
+    unresolved: list[str] = []
+
+    # 6. Veroeffentlichen.
+    try:
+        ergebnis = publish_single_page(
+            base_url, headers, str(readme_path), target, link_targets, unresolved,
+        )
+    except HTTPError as e:
+        body = e.read().decode() if hasattr(e, "read") else ""
+        print(f"Error: {e.code} {e.reason}", file=sys.stderr)
+        if body:
+            print(body, file=sys.stderr)
+        sys.exit(1)
+    except (ValueError, LookupError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # 7. Ausgabe wie im Buchmodus.
+    for ziel in sorted(set(unresolved)):
+        print(f"  WARNUNG: Anker im Zielbuch nicht gefunden, Link zeigt auf "
+              f"den Buchanfang: {ziel}")
+    print(f"  Page ID: {ergebnis['id']}")
+    print(f"  Page URL: {base_url}{ergebnis['url']}")
+    print("Done.")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1315,12 +1640,25 @@ def main():
             "'filename.md = Book Name' entry per line."
         ),
     )
+    parser.add_argument(
+        "--page-target", default=None,
+        help=(
+            "Publish the source file as a single page into an existing book or "
+            "chapter: 'book:<id>' or 'chapter:<id>'. Requires --upload; cannot be "
+            "combined with --book-name, --product-tag, --instance-id, --collection, "
+            "--collection-name or --collection-target-page; --output is ignored."
+        ),
+    )
     args = parser.parse_args()
 
     readme_path = Path(args.readme)
     if not readme_path.exists():
         print(f"Error: {readme_path} not found.", file=sys.stderr)
         sys.exit(1)
+
+    if args.page_target:
+        _main_einzelseite(args, readme_path)
+        return
 
     # 1. Parse and split README
     book_name, description, sections = split_readme_into_sections(str(readme_path))

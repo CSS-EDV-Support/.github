@@ -42,9 +42,46 @@ Publiziert eine `README.md` als BookStack-Buch mit Upsert-Strategie (erstellen o
 | `collection-dir` | Nein | leer | Pfad zu Bruno-Collection |
 | `collection-name` | Nein | automatisch | Anzeigename des Attachments |
 | `collection-target-page` | Nein | automatisch | Zielseite fuer das Attachment |
+| `page-target` | Nein | leer | Einzelseiten-Modus: `book:<id>` oder `chapter:<id>` |
 | `bookstack-url` | Ja | - | BookStack-Instanz-URL |
 | `bookstack-token-id` | Ja | - | API-Token-ID |
 | `bookstack-token-secret` | Ja | - | API-Token-Secret |
+
+#### Einzelseiten-Modus
+
+Mit `page-target` veröffentlicht die Action genau eine Markdown-Datei als eine Seite in einem bestehenden BookStack-Buch oder -Kapitel, sonst nichts: Bücher und Kapitel werden weder angelegt noch geändert. Das Ziel wird als `book:<id>` (Seite direkt im Buch) oder `chapter:<id>` (Seite im Kapitel) angegeben. Ohne `page-target` (Standard) läuft der Buchmodus wie bisher.
+
+- Der Seitenname stammt aus der ersten H1-Überschrift der Datei, ohne H1 aus dem Dateinamen (ohne Endung). Die H1-Zeile selbst gehört nicht zum Seiteninhalt; der gesamte Rest der Datei wird zum Inhalt der einen Seite.
+- Gibt es im Ziel bereits eine Seite mit diesem Namen, wird sie aktualisiert, sonst neu angelegt.
+- Es wird keine ZIP-Datei erzeugt: Der Schritt `Upload ZIP artifact` entfällt, der Output `zip-path` bleibt leer.
+- Sortierung und Tags der Seite werden nicht geändert.
+- Es wird nie gelöscht.
+
+Pro Aufruf wird eine Seite veröffentlicht; mehrere Seiten entsprechen mehreren Aufrufen der Action, jeweils mit eigenem `readme-path`:
+
+```yaml
+- uses: CSS-EDV-Support/.github/actions/publish-bookstack@main
+  with:
+    readme-path: 'docs/ext/Seite.md'
+    page-target: 'book:977'
+    bookstack-url: ${{ secrets.BOOKSTACK_URL }}
+    bookstack-token-id: ${{ secrets.BOOKSTACK_TOKEN_ID }}
+    bookstack-token-secret: ${{ secrets.BOOKSTACK_TOKEN_SECRET }}
+
+- uses: CSS-EDV-Support/.github/actions/publish-bookstack@main
+  with:
+    readme-path: 'docs/kb/Seite.md'
+    page-target: 'chapter:949'
+    bookstack-url: ${{ secrets.BOOKSTACK_URL }}
+    bookstack-token-id: ${{ secrets.BOOKSTACK_TOKEN_ID }}
+    bookstack-token-secret: ${{ secrets.BOOKSTACK_TOKEN_SECRET }}
+```
+
+**Hinweise:**
+- `page-target` ist unverträglich mit `book-name`, `product-tag`, `instance-id` und `collection-*`; bei dieser Kombination bricht die Action mit einer Fehlermeldung ab.
+- `upload` muss auf `'true'` bleiben (Standard), sonst bricht der Schritt mit Fehler ab.
+- `<!-- bookstack:ignore -->` und Seitenname 'Inhaltsverzeichnis' sind im Einzelseiten-Modus nicht erlaubt; ignore-below funktioniert wie gewohnt.
+- Bekannte Konsequenz: Wird die H1 umbenannt, entsteht eine neue Seite; die alte bleibt stehen und muss von Hand gelöscht werden, weil der Modus nie löscht.
 
 ## Workflow-Templates
 
