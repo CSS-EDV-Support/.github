@@ -38,8 +38,11 @@ inputs:
     description: |
       Optional mapping for cross-MD-file links. Newline-separated entries
       in the form "filename.md = Book Name". Links to other .md files
-      that match an entry are rewritten to BookStack book URLs
-      (/books/<slug>). Anchors on cross-book links are dropped.
+      that match an entry are rewritten to BookStack URLs. Paths are relative
+      to the repository root; the target file is read from the checkout and
+      split like its own publish run, so "other.md#heading" becomes
+      /books/<book>/page/<page>#bkmrk-... (real slugs via API). Unknown
+      anchors fall back to the book URL and are logged as a warning.
     required: false
     default: ''
   bookstack-url:
