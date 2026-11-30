@@ -518,6 +518,8 @@ class FakeBookStack:
             segmente[-1] = "{id}"
         route = (method, "/".join(segmente))
 
+        if route == ("GET", "/api/books"):
+            return {"data": list(self.books), "total": len(self.books)}
         if route == ("GET", "/api/books/{id}"):
             return self._datensatz(self.books, kennung, url)
         if route == ("GET", "/api/chapters/{id}"):
@@ -730,11 +732,11 @@ class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
         pfad.write_text(inhalt, encoding="utf-8")
         return str(pfad)
 
-    def _veroeffentliche(self, pfad: str, ziel: tuple[str, int], slug_map=None) -> dict:
+    def _veroeffentliche(self, pfad: str, ziel: tuple[str, int], link_targets=None) -> dict:
         """Ruft publish_single_page auf; die Fortschrittsausgabe landet in self.ausgabe."""
         ausgabe = io.StringIO()
         with contextlib.redirect_stdout(ausgabe):
-            ergebnis = pub.publish_single_page("https://bs", {}, pfad, ziel, slug_map)
+            ergebnis = pub.publish_single_page("https://bs", {}, pfad, ziel, link_targets)
         self.ausgabe = ausgabe.getvalue()
         return ergebnis
 
@@ -827,7 +829,7 @@ class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
     def test_link_map_rewrites_cross_book_links(self):
         fake = self._fake(books=[self.BUCH])
         self._veroeffentliche(self._quelle("# Seite A\n\n[X](andere.md)\n"), ("book", 977),
-                              slug_map={"andere.md": "anderes-buch"})
+                              link_targets={"andere.md": "anderes-buch"})
         schreibend = fake.schreibende()
         self.assertEqual(len(schreibend), 1)
         self.assertEqual(schreibend[0]["payload"]["markdown"], "[X](/books/anderes-buch)")
@@ -1097,6 +1099,24 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(len(schreibend), 1)
         self.assertIn("/books/anderes-buch", schreibend[0]["payload"]["markdown"])
 
+    def test_link_map_uses_api_slugs_and_target_anchors(self):
+        # Wie im Buchmodus: echte Slugs per API, Anker zeigen auf Seite und Sprungmarke.
+        fake = self._fake(
+            books=[self.BUCH, {"id": 5, "name": "Anderes Buch", "slug": "anderes-buch-x7a"}],
+            pages=[{"id": 60, "book_id": 5, "name": "Betrieb", "slug": "betrieb-q2c"}])
+        (self.verz / "andere.md").write_text(
+            "# Anderes Buch\n\n## Betrieb\n\n### Suchindex\n\nText.\n", encoding="utf-8")
+        self._quelle("# Seite A\n\n[X](andere.md#suchindex) [Y](andere.md#gibt-es-nicht)\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977",
+                                      "--link-map", "andere.md = Anderes Buch")
+        self.assertIsNone(code)
+        self.assertEqual(
+            fake.schreibende()[0]["payload"]["markdown"],
+            "[X](/books/anderes-buch-x7a/page/betrieb-q2c#bkmrk-suchindex) "
+            "[Y](/books/anderes-buch-x7a)")
+        self.assertIn("Anker im Zielbuch nicht gefunden, Link zeigt auf den Buchanfang: "
+                      "andere.md#gibt-es-nicht", out)
+
     def test_not_found_exits_with_1(self):
         fake = self._fake(books=[self.BUCH])
         code, out, err = self._starte("--upload", "--page-target", "book:1")
@@ -1126,6 +1146,135 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertIsNone(code)
         self.assertTrue((self.verz / "x.zip").is_file())
         self.assertEqual(fake.aufrufe, [])
+
+
+class BookstackSlugTests(unittest.TestCase):
+    """Fallback-Slugs muessen BookStacks ``Str::slug`` treffen, sonst zeigt der
+    Link vor dem ersten API-Lauf auf eine nicht existierende Seite."""
+
+    def test_umlauts_and_punctuation(self):
+        self.assertEqual(pub._bookstack_slug("KI-Zugänge, Modellprofile und Suchprofile"),
+                         "ki-zugange-modellprofile-und-suchprofile")
+
+    def test_punctuation_is_dropped_not_hyphenated(self):
+        self.assertEqual(pub._bookstack_slug("AIDA-Indexierung (ab WinLine 12.36)"),
+                         "aida-indexierung-ab-winline-1236")
+
+    def test_sharp_s_dashes_and_accents(self):
+        self.assertEqual(pub._bookstack_slug("Straße – Café"), "strasse-cafe")
+
+    def test_book_slug_unchanged_for_existing_books(self):
+        self.assertEqual(pub._book_name_to_slug("MESO WebArchiv BelegPro-Rucksack"),
+                         "meso-webarchiv-belegpro-rucksack")
+
+
+ZIELBUCH = """# Zielbuch
+
+Beschreibung.
+
+## Inhaltsverzeichnis
+
+- [Suchindex](#suchindex)
+
+## Betrieb
+
+Text.
+
+### Suchindex
+
+Text.
+
+## Pipeline-Konfiguration
+
+Text.
+
+<!-- bookstack:ignore-below -->
+
+## Intern
+
+### Nur im Repo
+"""
+
+
+class CrossBookLinkTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "ziel.md").write_text(ZIELBUCH, encoding="utf-8")
+        self.targets = pub._resolve_link_map_targets(
+            {"docs/ziel.md": "MESO Zielbuch"}, None, None, self.root)
+
+    def _rewrite(self, md: str, unresolved: list | None = None) -> str:
+        return pub._rewrite_cross_book_links(md, self.targets, unresolved)
+
+    def test_sub_heading_resolves_to_page_and_bookstack_anchor(self):
+        self.assertEqual(self._rewrite("[x](ziel.md#suchindex)"),
+                         "[x](/books/meso-zielbuch/page/betrieb#bkmrk-suchindex)")
+
+    def test_h2_title_resolves_to_page_without_fragment(self):
+        self.assertEqual(self._rewrite("[x](ziel.md#pipeline-konfiguration)"),
+                         "[x](/books/meso-zielbuch/page/pipeline-konfiguration)")
+
+    def test_link_without_anchor_points_to_book(self):
+        self.assertEqual(self._rewrite("[x](../docs/ziel.md)"), "[x](/books/meso-zielbuch)")
+
+    def test_unknown_anchor_falls_back_to_book_and_is_reported(self):
+        offen: list[str] = []
+        self.assertEqual(self._rewrite("[x](ziel.md#gibt-es-nicht)", offen),
+                         "[x](/books/meso-zielbuch)")
+        self.assertEqual(offen, ["ziel.md#gibt-es-nicht"])
+
+    def test_ignored_parts_of_target_are_not_link_targets(self):
+        # Inhaltsverzeichnis und alles unter ignore-below werden keine Seiten.
+        offen: list[str] = []
+        self._rewrite("[a](ziel.md#inhaltsverzeichnis) [b](ziel.md#nur-im-repo)", offen)
+        self.assertEqual(offen, ["ziel.md#inhaltsverzeichnis", "ziel.md#nur-im-repo"])
+
+    def test_unmapped_file_is_left_alone(self):
+        self.assertEqual(self._rewrite("[x](fremd.md#a)"), "[x](fremd.md#a)")
+
+    def test_missing_target_file_still_links_the_book(self):
+        targets = pub._resolve_link_map_targets(
+            {"docs/fehlt.md": "MESO Fehlt"}, None, None, self.root)
+        self.assertEqual(pub._rewrite_cross_book_links("[x](fehlt.md#a)", targets),
+                         "[x](/books/meso-fehlt)")
+
+    def test_plain_slug_values_keep_working(self):
+        self.assertEqual(pub._rewrite_cross_book_links("[x](a.md#b)", {"a.md": "buch-a"}),
+                         "[x](/books/buch-a)")
+
+    def test_api_slugs_win_and_are_fetched_once(self):
+        aufrufe: list[str] = []
+
+        def _fake_get_all(url, headers):
+            aufrufe.append(url)
+            if url.endswith("/api/books"):
+                return [{"id": 5, "name": "MESO Zielbuch", "slug": "meso-zielbuch-x7a"}]
+            return [{"book_id": 5, "name": "Betrieb", "slug": "betrieb-q2c"},
+                    {"book_id": 9, "name": "Betrieb", "slug": "fremdes-buch"}]
+
+        with mock.patch.object(pub, "_api_get_all", _fake_get_all):
+            targets = pub._resolve_link_map_targets(
+                {"docs/ziel.md": "MESO Zielbuch", "docs/andere.md": "MESO Andere"},
+                "https://bs", {"Authorization": "x"}, self.root)
+
+        self.assertEqual(len(aufrufe), 2, "Buecher und Seiten je genau einmal abrufen")
+        self.assertEqual(pub._rewrite_cross_book_links("[x](ziel.md#suchindex)", targets),
+                         "[x](/books/meso-zielbuch-x7a/page/betrieb-q2c#bkmrk-suchindex)")
+        # Ein noch nicht existierendes Buch faellt auf den abgeleiteten Slug zurueck.
+        self.assertEqual(targets["docs/andere.md"]["book_slug"], "meso-andere")
+
+    def test_api_failure_falls_back_to_derived_slugs(self):
+        def _kaputt(url, headers):
+            raise OSError("429")
+
+        with mock.patch.object(pub, "_api_get_all", _kaputt):
+            targets = pub._resolve_link_map_targets(
+                {"docs/ziel.md": "MESO Zielbuch"}, "https://bs", {"Authorization": "x"}, self.root)
+        self.assertEqual(pub._rewrite_cross_book_links("[x](ziel.md#suchindex)", targets),
+                         "[x](/books/meso-zielbuch/page/betrieb#bkmrk-suchindex)")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -738,81 +739,161 @@ def _parse_link_map(link_map_str: str) -> dict[str, str]:
     return result
 
 
-def _book_name_to_slug(name: str) -> str:
-    """Derive a BookStack-compatible book slug from a book name.
+def _bookstack_slug(name: str) -> str:
+    """Reproduce the slug BookStack derives from a book or page name.
 
-    Matches BookStack's default slug algorithm (Str::slug):
-    transliterate to ASCII, lowercase, non-alnum to hyphen, collapse hyphens.
+    BookStack uses Laravel's ``Str::slug($name)`` (language ``en``)::
+
+        ascii()                       -> transliterate (ä -> a, ß -> ss, é -> e)
+        '_' -> '-', '@' -> '-at-'
+        lowercase
+        drop everything except letters, digits, whitespace and '-'
+        collapse runs of '-' and whitespace into one '-', trim '-'
+
+    Punctuation is **dropped**, not turned into a hyphen: ``Version 12.36``
+    becomes ``version-1236``.  Only a fallback -- in upload mode the real
+    slugs come from the API, because BookStack appends a random suffix when a
+    slug is already taken in the book.
     """
-    # German umlaut transliteration
     translit = {
         "ä": "a", "ö": "o", "ü": "u", "ß": "ss",
         "Ä": "a", "Ö": "o", "Ü": "u",
+        # Str::ascii maps typographic dashes to a plain hyphen.
+        "–": "-", "—": "-",
     }
-    slug = "".join(translit.get(c, c) for c in name).lower()
-    slug = re.sub(r"[^a-z0-9]+", "-", slug)
-    return slug.strip("-")
+    text = "".join(translit.get(c, c) for c in name)
+    # Remaining diacritics (é, ç, ...): Str::ascii strips them as well.
+    text = "".join(c for c in unicodedata.normalize("NFKD", text)
+                   if not unicodedata.combining(c))
+    text = text.replace("_", "-").replace("@", "-at-").lower()
+    text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE)
+    text = re.sub(r"[-\s]+", "-", text)
+    return text.strip("-")
 
 
-def _resolve_link_map_slugs(
+def _book_name_to_slug(name: str) -> str:
+    """Deterministic slug of a book name (see ``_bookstack_slug``)."""
+    return _bookstack_slug(name)
+
+
+def _load_heading_map_of_file(path: Path) -> dict[str, dict]:
+    """Heading map of another published file, split exactly as its own run does.
+
+    Same H2 split, same ``ignore-below``/``ignore`` handling, same anchor ids --
+    so a link from book A to ``b.md#abschnitt`` lands on the page and heading
+    that the publish run of book B creates.  Empty if the file is missing.
+    """
+    if not path.is_file():
+        return {}
+    _, _, sections = split_readme_into_sections(str(path))
+    return _build_heading_page_map([s for s in sections if not _section_ignored(s)])
+
+
+def _resolve_link_map_targets(
     link_map: dict[str, str],
     base_url: str | None,
     headers: dict | None,
-) -> dict[str, str]:
-    """For each ``file.md -> book-name`` entry, resolve the book slug.
+    root: Path,
+) -> dict[str, dict]:
+    """For each ``file.md -> book-name`` entry, resolve what a link needs.
 
-    If API access is available (base_url + headers), look up the real slug
-    via BookStack API.  Otherwise (or if the book doesn't exist yet),
-    fall back to a deterministic slug derived from the book name.
+    Returns ``{filename: {"book_slug": str, "heading_map": {...},
+    "page_slugs": {page title: slug}}}``.
+
+    * ``heading_map`` comes from the target file in the checkout (``root`` is
+      the directory the link-map paths are relative to -- the repository root
+      in the action).
+    * With API access, book and page slugs are the real ones; books and pages
+      are each listed **once** for all entries (BookStack throttles bursts).
+      Without API access, or while a book or page does not exist yet, the
+      slugs are derived deterministically from the names.
     """
-    result: dict[str, str] = {}
+    books_by_name: dict[str, dict] = {}
+    pages_by_book: dict[int, dict[str, str]] = {}
+    if base_url and headers:
+        try:
+            books_by_name = {b.get("name"): b
+                             for b in _api_get_all(urljoin(base_url, "/api/books"), headers)}
+            for p in _api_get_all(urljoin(base_url, "/api/pages"), headers):
+                pages_by_book.setdefault(p.get("book_id"), {})[p.get("name")] = p.get("slug")
+        except Exception as e:  # API trouble must not stop the publish run
+            print(f"  WARNUNG: Buecher/Seiten fuer Cross-Book-Links nicht abrufbar ({e}), "
+                  f"Slugs werden aus den Namen abgeleitet.")
+            books_by_name, pages_by_book = {}, {}
+
+    result: dict[str, dict] = {}
     for filename, book_name in link_map.items():
-        slug = None
-        if base_url and headers:
-            try:
-                _, slug = find_book(base_url, headers, book_name)
-            except Exception:
-                slug = None
-        if not slug:
-            slug = _book_name_to_slug(book_name)
-        result[filename] = slug
+        book = books_by_name.get(book_name)
+        result[filename] = {
+            "book_slug": (book or {}).get("slug") or _book_name_to_slug(book_name),
+            "heading_map": _load_heading_map_of_file(root / filename),
+            "page_slugs": pages_by_book.get((book or {}).get("id"), {}),
+        }
     return result
 
 
-def _rewrite_cross_book_links(markdown: str, slug_map: dict[str, str]) -> str:
+def _rewrite_cross_book_links(
+    markdown: str,
+    targets: dict[str, dict | str],
+    unresolved: list[str] | None = None,
+) -> str:
     """Rewrite ``](file.md)`` and ``](file.md#anchor)`` links to other
     BookStack books.
 
     Targets are matched by exact path, by basename, or by suffix match,
-    so both ``docs/foo.md`` and ``foo.md`` resolve to the same slug.
-    Anchors are dropped — BookStack page anchors would require knowledge
-    of the target book's page structure, which we don't have here.
+    so both ``docs/foo.md`` and ``foo.md`` resolve to the same book.
+
+    * ``file.md``                      -> ``/books/{book}``
+    * ``file.md#h2-title``             -> ``/books/{book}/page/{page}``
+    * ``file.md#sub-heading``          -> ``/books/{book}/page/{page}#bkmrk-...``
+    * ``file.md#unknown``              -> ``/books/{book}`` (listed in ``unresolved``)
+
+    ``targets`` values are entries from ``_resolve_link_map_targets``; a plain
+    string is taken as the book slug alone (anchors then fall back to the book).
     """
-    if not slug_map:
+    if not targets:
         return markdown
 
+    entries: dict[str, dict] = {
+        path: (value if isinstance(value, dict)
+               else {"book_slug": value, "heading_map": {}, "page_slugs": {}})
+        for path, value in targets.items()
+    }
+
     # Build lookup variants: exact path AND basename for each entry
-    lookup: dict[str, str] = {}
-    for path, slug in slug_map.items():
-        lookup[path] = slug
+    lookup: dict[str, dict] = {}
+    for path, entry in entries.items():
+        lookup[path] = entry
         basename = path.rsplit("/", 1)[-1]
-        lookup.setdefault(basename, slug)
+        lookup.setdefault(basename, entry)
 
     def _replace(m: re.Match) -> str:
         link_text, target = m.group(1), m.group(2)
-        file_part = target.split("#", 1)[0]
+        file_part, _, anchor = target.partition("#")
 
-        slug = lookup.get(file_part)
-        if slug is None:
+        entry = lookup.get(file_part)
+        if entry is None:
             # Try suffix match (handles "docs/foo.md" vs "foo.md" mismatches)
-            for path, candidate in slug_map.items():
+            for path, candidate in entries.items():
                 if file_part.endswith("/" + path) or path.endswith("/" + file_part):
-                    slug = candidate
+                    entry = candidate
                     break
 
-        if slug is None:
+        if entry is None:
             return m.group(0)
-        return f"[{link_text}](/books/{slug})"
+
+        url = f"/books/{entry['book_slug']}"
+        if anchor:
+            hit = entry["heading_map"].get(anchor)
+            if hit is None:
+                if unresolved is not None:
+                    unresolved.append(target)
+            else:
+                page_slug = entry["page_slugs"].get(hit["page"]) or _bookstack_slug(hit["page"])
+                url += f"/page/{page_slug}"
+                if hit["anchor"]:
+                    url += f"#{hit['anchor']}"
+        return f"[{link_text}]({url})"
 
     return re.sub(r"\[([^\]]+)\]\(([^)]+\.md(?:#[^)]*)?)\)", _replace, markdown)
 
@@ -1068,19 +1149,36 @@ def publish_to_bookstack(
                   f"({neu} neu hochgeladen, {len(image_url_map) - neu} wiederverwendet)")
 
         anhang_url_map: dict[str, str] = {}
-        for src, eintrag in datei_anhaenge.items():
-            ziel_seite = page_id_map.get(eintrag["pages"][0])
-            if not ziel_seite:
-                print(f"  WARNUNG: Zielseite fuer {src} nicht gefunden, "
-                      f"Link bleibt unveraendert.")
-                continue
-            ergebnis = upsert_attachment(
-                base_url, headers, ziel_seite, eintrag["name"], eintrag["bytes"],
-                eintrag["name"], get_page_attachments(base_url, headers, ziel_seite),
-            )
-            anhang_url_map[src] = f"/attachments/{ergebnis['id']}"
-        if anhang_url_map:
-            print(f"  Verlinkte Dateien: {len(anhang_url_map)} als Anhang bereitgestellt")
+        if datei_anhaenge:
+            # Einmal alle Anhaenge holen statt je Datei -- get_page_attachments
+            # laedt intern ohnehin die komplette Liste und filtert nur danach.
+            alle_anhaenge = _api_get_all(urljoin(base_url, "/api/attachments"), headers)
+            neu = ersetzt = 0
+            for src, eintrag in datei_anhaenge.items():
+                ziel_seite = page_id_map.get(eintrag["pages"][0])
+                if not ziel_seite:
+                    print(f"  WARNUNG: Zielseite fuer {src} nicht gefunden, "
+                          f"Link bleibt unveraendert.")
+                    continue
+                seiten_anhaenge = [a for a in alle_anhaenge
+                                   if a.get("uploaded_to") == ziel_seite]
+                war_vorhanden = any(a.get("name") == eintrag["name"]
+                                    for a in seiten_anhaenge)
+                ergebnis = upsert_attachment(
+                    base_url, headers, ziel_seite, eintrag["name"],
+                    eintrag["bytes"], eintrag["name"], seiten_anhaenge,
+                )
+                if war_vorhanden:
+                    ersetzt += 1
+                else:
+                    neu += 1
+                    # Damit eine zweite Datei desselben Laufs sie schon sieht.
+                    alle_anhaenge.append({"name": eintrag["name"],
+                                          "uploaded_to": ziel_seite,
+                                          "id": ergebnis["id"]})
+                anhang_url_map[src] = f"/attachments/{ergebnis['id']}"
+            print(f"  Verlinkte Dateien: {len(anhang_url_map)} als Anhang bereitgestellt "
+                  f"({neu} neu, {ersetzt} vorhandene aktualisiert)")
 
         link_updates = 0
         for page in pages_data:
@@ -1297,10 +1395,13 @@ def update_single_page(base_url: str, headers: dict, page_id: int,
 
 def publish_single_page(base_url: str, headers: dict, source_path: str,
                         target: tuple[str, int],
-                        slug_map: dict[str, str] | None = None) -> dict:
+                        link_targets: dict[str, dict | str] | None = None,
+                        unresolved: list[str] | None = None) -> dict:
     """Veroeffentlicht eine Quelldatei als Einzelseite in einem Buch oder Kapitel.
 
-    target ist (art, id) wie von parse_page_target. Gibt {"id", "slug", "url"}
+    target ist (art, id) wie von parse_page_target. link_targets kommt aus
+    _resolve_link_map_targets; nicht aufloesbare Anker landen in unresolved.
+    Gibt {"id", "slug", "url"}
     zurueck, die URL relativ als /books/<buch-slug>/page/<seiten-slug>. Wirft
     ValueError bei <!-- bookstack:ignore --> oder Seitenname 'Inhaltsverzeichnis'
     (vor jedem API-Aufruf) und LookupError bei fehlendem Buch/Kapitel oder
@@ -1318,8 +1419,8 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
             f"Page name 'Inhaltsverzeichnis' is not supported in single-page mode ({source_path})."
         )
 
-    if slug_map:
-        markdown = _rewrite_cross_book_links(markdown, slug_map)
+    if link_targets:
+        markdown = _rewrite_cross_book_links(markdown, link_targets, unresolved)
 
     # Ziel aufloesen; beim Kapitel kommt das Buch (und damit sein Slug) aus dem Kapitel.
     art, ziel_id = target
@@ -1446,19 +1547,23 @@ def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
 
     headers = _api_headers(token_id, token_secret, args.user_agent)
 
-    # 5. Link-Map wie im Buchmodus (Datei oder Inline-Text), Slugs deterministisch.
+    # 5. Link-Map wie im Buchmodus (Datei oder Inline-Text). Der Modus laedt immer
+    # hoch, also echte Buch- und Seiten-Slugs per API; die link-map-Pfade sind
+    # relativ zum Arbeitsverzeichnis (Repo-Wurzel).
     link_map_raw = args.link_map or ""
     if link_map_raw:
         candidate = Path(link_map_raw)
         if candidate.is_file():
             link_map_raw = candidate.read_text(encoding="utf-8")
     link_map = _parse_link_map(link_map_raw)
-    slug_map = _resolve_link_map_slugs(link_map, None, None) if link_map else None
+    link_targets = (_resolve_link_map_targets(link_map, base_url, headers, Path.cwd())
+                    if link_map else None)
+    unresolved: list[str] = []
 
     # 6. Veroeffentlichen.
     try:
         ergebnis = publish_single_page(
-            base_url, headers, str(readme_path), target, slug_map,
+            base_url, headers, str(readme_path), target, link_targets, unresolved,
         )
     except HTTPError as e:
         body = e.read().decode() if hasattr(e, "read") else ""
@@ -1471,6 +1576,9 @@ def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
         sys.exit(1)
 
     # 7. Ausgabe wie im Buchmodus.
+    for ziel in sorted(set(unresolved)):
+        print(f"  WARNUNG: Anker im Zielbuch nicht gefunden, Link zeigt auf "
+              f"den Buchanfang: {ziel}")
     print(f"  Page ID: {ergebnis['id']}")
     print(f"  Page URL: {base_url}{ergebnis['url']}")
     print("Done.")
@@ -1574,11 +1682,26 @@ def main():
             link_map_raw = candidate.read_text(encoding="utf-8")
     link_map = _parse_link_map(link_map_raw)
     if link_map:
-        slug_map = _resolve_link_map_slugs(link_map, None, None)
+        # Im Upload-Modus die echten Buch- und Seiten-Slugs per API holen; sonst
+        # (ZIP-Lauf, fehlende Zugangsdaten) aus den Namen ableiten. Die
+        # link-map-Pfade sind relativ zum Arbeitsverzeichnis (Repo-Wurzel).
+        api_url = os.environ.get("BOOKSTACK_URL", "").rstrip("/") if args.upload else ""
+        api_id = os.environ.get("BOOKSTACK_TOKEN_ID", "")
+        api_secret = os.environ.get("BOOKSTACK_TOKEN_SECRET", "")
+        api_headers = (_api_headers(api_id, api_secret, args.user_agent)
+                       if api_url and api_id and api_secret else None)
+        targets = _resolve_link_map_targets(
+            link_map, api_url or None, api_headers, Path.cwd())
+        unresolved: list[str] = []
         for section in sections:
-            section["content"] = _rewrite_cross_book_links(section["content"], slug_map)
-        description = _rewrite_cross_book_links(description, slug_map)
-        print(f"Cross-book links: {len(slug_map)} target(s) mapped (deterministic slugs)")
+            section["content"] = _rewrite_cross_book_links(
+                section["content"], targets, unresolved)
+        description = _rewrite_cross_book_links(description, targets, unresolved)
+        herkunft = "Slugs per API" if api_headers else "deterministische Slugs"
+        print(f"Cross-book links: {len(targets)} target(s) mapped ({herkunft})")
+        for ziel in sorted(set(unresolved)):
+            print(f"  WARNUNG: Anker im Zielbuch nicht gefunden, Link zeigt auf "
+                  f"den Buchanfang: {ziel}")
 
     # 2. Bundle API test collection (optional)
     attachment_config: list[dict] = []
