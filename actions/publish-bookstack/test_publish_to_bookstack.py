@@ -1090,6 +1090,7 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
     """
     BUCH = {"id": 977, "name": "Testbuch", "slug": "testbuch"}
     QUELLE = "# Seite A\n\nText\n"
+    BUCH_QUELLE = KB_FRONTMATTER + "\n# Buch\n\nIntro\n\n## Teil\n\nText\n"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1275,6 +1276,51 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
             code, out, err = self._starte("--output", str(self.verz / "x.zip"))
         self.assertIsNone(code)
         self.assertTrue((self.verz / "x.zip").is_file())
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_book_mode_zip_has_tags_and_no_frontmatter(self):
+        fake = self._fake()
+        self._quelle(self.BUCH_QUELLE)
+        code, out, err = self._starte("--output", str(self.verz / "x.zip"))
+        self.assertIsNone(code)
+        with zipfile.ZipFile(self.verz / "x.zip") as zf:
+            buch = pub.json.loads(zf.read("data.json"))["book"]
+        self.assertEqual(buch["description_html"], "<p>Intro</p>")
+        self.assertEqual(buch["tags"][3:], KB_TAGS)
+        self.assertNotIn("applies-to", pub.json.dumps(buch["pages"], ensure_ascii=False))
+        self.assertIn("Frontmatter tags: 11", out)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_book_mode_upload_sends_frontmatter_tags(self):
+        self._fake()
+        self._quelle(self.BUCH_QUELLE)
+        with mock.patch.object(pub, "publish_to_bookstack", return_value=1) as veroeffentlichen:
+            code, out, err = self._starte("--upload", "--output", str(self.verz / "x.zip"))
+        self.assertIsNone(code)
+        args = veroeffentlichen.call_args.args
+        self.assertEqual(args[3], "<p>Intro</p>")   # description_html
+        self.assertEqual(args[4][3:], KB_TAGS)      # tags
+
+    def test_book_mode_unclosed_frontmatter_exits_with_1(self):
+        fake = self._fake()
+        self._quelle("---\naudience: A\n# Buch\n\n## Teil\nText\n")
+        code, out, err = self._starte("--output", str(self.verz / "x.zip"))
+        self.assertEqual(code, 1)
+        self.assertIn("Error: YAML frontmatter in README.md is not closed", err)
+        self.assertFalse((self.verz / "x.zip").exists())
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_book_mode_unclosed_frontmatter_in_linked_file_exits_with_1(self):
+        fake = self._fake()
+        (self.verz / "andere.md").write_text("---\ntitle: x\n# Anderes Buch\n",
+                                             encoding="utf-8")
+        self._quelle("# Buch\n\n## Teil\n\n[X](andere.md#a)\n")
+        code, out, err = self._starte("--output", str(self.verz / "x.zip"),
+                                      "--link-map", "andere.md = Anderes Buch")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: YAML frontmatter in ", err)
+        self.assertIn("andere.md is not closed", err)
+        self.assertFalse((self.verz / "x.zip").exists())
         self.assertEqual(fake.aufrufe, [])
 
 
@@ -1581,6 +1627,22 @@ class FrontmatterTagsTests(unittest.TestCase):
             pfad.write_text("---\naudience: A\n# A\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 pub.read_frontmatter_tags(str(pfad))
+
+
+class BookTagsTests(unittest.TestCase):
+    def test_book_tags_without_extras_unchanged(self):
+        self.assertEqual([t["name"] for t in pub._book_tags("A, B")],
+                         ["product", "product", "source", "generated"])
+
+    def test_book_tags_append_frontmatter_tags(self):
+        tags = pub._book_tags("A", EXT_TAGS)
+        self.assertEqual([t["name"] for t in tags[:3]], ["product", "source", "generated"])
+        self.assertEqual(tags[3:], EXT_TAGS)
+
+    def test_build_data_json_appends_frontmatter_tags(self):
+        data = build_data_json("Buch", "", [{"title": "S", "content": "x"}], "p", "i",
+                               frontmatter_tags=KB_TAGS)
+        self.assertEqual(data["book"]["tags"][3:], KB_TAGS)
 
 
 if __name__ == "__main__":

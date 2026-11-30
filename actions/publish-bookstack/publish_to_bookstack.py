@@ -369,12 +369,26 @@ def _section_ignored(section: dict) -> bool:
     return BOOKSTACK_IGNORE_MARKER in section.get("content", "")
 
 
+def _book_tags(product_tag: str, extra_tags: list[dict] | None = None) -> list[dict]:
+    """Tags des Buchs: product (je Kommawert), source, generated, danach extra_tags.
+
+    extra_tags sind die Tags aus dem YAML-Frontmatter der Quelldatei.
+    """
+    return [
+        *[{"name": "product", "value": t.strip()} for t in product_tag.split(",") if t.strip()],
+        {"name": "source", "value": "README.md"},
+        {"name": "generated", "value": datetime.now().strftime("%Y-%m-%d")},
+        *(extra_tags or []),
+    ]
+
+
 def build_data_json(
     book_name: str, description: str, sections: list[dict],
     product_tag: str, instance_id: str,
     attachment_files: list[dict] | None = None,
     images: dict[str, dict] | None = None,
     datei_anhaenge: dict[str, dict] | None = None,
+    frontmatter_tags: list[dict] | None = None,
 ) -> dict:
     """Build the BookStack Portable ZIP data.json structure.
 
@@ -386,6 +400,9 @@ def build_data_json(
     ``datei_anhaenge`` does the same for links to local non-Markdown files
     (``_collect_local_attachments``): they become page attachments, and the link
     turns into ``[[bsexport:attachment:<id>]]``.
+
+    ``frontmatter_tags`` (aus ``read_frontmatter_tags``) werden hinter den
+    Buch-Tags product/source/generated angehaengt.
     """
     attachment_files = attachment_files or []
     images = images or {}
@@ -463,11 +480,7 @@ def build_data_json(
             "name": book_name,
             "description_html": desc_html,
             "pages": pages,
-            "tags": [
-                *[{"name": "product", "value": t.strip()} for t in product_tag.split(",") if t.strip()],
-                {"name": "source", "value": "README.md"},
-                {"name": "generated", "value": datetime.now().strftime("%Y-%m-%d")},
-            ],
+            "tags": _book_tags(product_tag, frontmatter_tags),
         },
     }
 
@@ -1846,8 +1859,13 @@ def main():
         _main_einzelseite(args, readme_path)
         return
 
-    # 1. Parse and split README
-    book_name, description, sections = split_readme_into_sections(str(readme_path))
+    # 1. Parse and split README (YAML-Frontmatter ist dabei bereits entfernt)
+    try:
+        book_name, description, sections = split_readme_into_sections(str(readme_path))
+        frontmatter_tags = read_frontmatter_tags(str(readme_path))
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     if args.book_name:
         book_name = args.book_name
 
@@ -1859,6 +1877,8 @@ def main():
     print(f"Product tag(s): {product_tag}")
     print(f"Instance ID: {instance_id}")
     print(f"Pages: {len(page_sections)}")
+    if frontmatter_tags:
+        print(f"Frontmatter tags: {len(frontmatter_tags)}")
 
     # 1b. Cross-book link rewriting: ](other.md) -> ](/books/<slug>)
     link_map_raw = args.link_map or ""
@@ -1876,8 +1896,13 @@ def main():
         api_secret = os.environ.get("BOOKSTACK_TOKEN_SECRET", "")
         api_headers = (_api_headers(api_id, api_secret, args.user_agent)
                        if api_url and api_id and api_secret else None)
-        targets = _resolve_link_map_targets(
-            link_map, api_url or None, api_headers, Path.cwd())
+        # Eine Link-Map-Datei mit nicht geschlossenem Frontmatter bricht den Lauf ab.
+        try:
+            targets = _resolve_link_map_targets(
+                link_map, api_url or None, api_headers, Path.cwd())
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         unresolved: list[str] = []
         for section in sections:
             section["content"] = _rewrite_cross_book_links(
@@ -1928,7 +1953,8 @@ def main():
                  **{i["name"]: i["bytes"] for i in images.values()},
                  **{a["name"]: a["bytes"] for a in datei_anhaenge.values()}}
     data = build_data_json(book_name, description, sections, product_tag, instance_id,
-                           zip_attachment_files, images, datei_anhaenge)
+                           zip_attachment_files, images, datei_anhaenge,
+                           frontmatter_tags)
     output_path = create_zip(data, args.output, zip_files)
     zip_size = Path(output_path).stat().st_size
     print(f"ZIP created: {output_path} ({zip_size:,} bytes)")
@@ -1951,11 +1977,7 @@ def main():
 
         desc_html = _description_to_html(description)
 
-        tags = [
-            *[{"name": "product", "value": t.strip()} for t in product_tag.split(",") if t.strip()],
-            {"name": "source", "value": "README.md"},
-            {"name": "generated", "value": datetime.now().strftime("%Y-%m-%d")},
-        ]
+        tags = _book_tags(product_tag, frontmatter_tags)
 
         # Build pages list (without TOC, with download section for attachments)
         pages_data: list[dict] = []
