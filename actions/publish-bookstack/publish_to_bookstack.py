@@ -102,9 +102,168 @@ def _description_to_html(description: str) -> str:
 BOOKSTACK_IGNORE_BELOW_MARKER = "<!-- bookstack:ignore-below -->"
 
 
+# YAML-Frontmatter am Dateianfang (--- ... ---) ist Metadaten, kein Inhalt. Er
+# wird beim Lesen jeder Markdown-Quelle als Allererstes entfernt, noch vor dem
+# Abschneiden am 'ignore-below'-Marker und vor jeder Aufteilung in Abschnitte.
+# So landet er weder in der Buchbeschreibung noch auf einer Seite und stoert
+# auch den Anker-Abgleich fuer Querbuch-Links nicht. Dateien ohne Frontmatter
+# bleiben unveraendert.
+
+def _split_frontmatter(text: str, source: str) -> tuple[list[str] | None, str]:
+    """Trennt ein YAML-Frontmatter vom Text ab.
+
+    Liefert (zeilen_zwischen_den_trennern, rest) oder (None, text), wenn die erste
+    Zeile kein '---' ist (nachgestellte Leerzeichen erlaubt; eine BOM davor wird
+    nur dann uebergangen, wenn Frontmatter folgt). Das Ende ist die naechste Zeile
+    '---' oder '...'. Fehlt sie, wird ValueError geworfen: Ein Block, dessen Ende
+    unbekannt ist, darf nie als Inhalt veroeffentlicht werden.
+    """
+    lines = text.split("\n")
+    if lines[0].removeprefix("﻿").rstrip() != "---":
+        return None, text
+    for end in range(1, len(lines)):
+        if lines[end].rstrip() in ("---", "..."):
+            return lines[1:end], "\n".join(lines[end + 1:])
+    raise ValueError(
+        f"YAML frontmatter in {source} is not closed (missing '---' or '...')."
+    )
+
+
+def read_source_text(path: str) -> str:
+    """Liest eine Markdown-Quelle (UTF-8) ohne YAML-Frontmatter."""
+    return _split_frontmatter(Path(path).read_text(encoding="utf-8"), path)[1]
+
+
+# Aus dem Frontmatter werden genau vier Felder zu BookStack-Tags (gleicher Name,
+# Reihenfolge = Tag-Reihenfolge). Alle anderen Felder (title, description, ...)
+# werden ignoriert. Getrennt wird nur bei Skalarwerten der ersten drei Felder.
+FRONTMATTER_TAG_FIELDS = ("audience", "article-type", "applies-to", "updated")
+FRONTMATTER_SPLIT_FIELDS = ("audience", "article-type", "applies-to")
+
+_FRONTMATTER_KEY_LINE = re.compile(r"([A-Za-z0-9_-]+):(.*)")
+_FRONTMATTER_LIST_LINE = re.compile(r"\s*-(?:\s+(.*))?")
+
+
+def _unquote(value: str) -> str:
+    """Entquotet einen YAML-Wert in "..." oder '...'; sonst unveraendert."""
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return re.sub(r'\\(["\\])', r"\1", value[1:-1])
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value
+
+
+def _parse_frontmatter(lines: list[str], source: str) -> dict[str, str | list[str]]:
+    """Liest eine kleine YAML-Teilmenge: 'schluessel: wert' und Blocklisten.
+
+    Kein vollstaendiger YAML-Parser. Nicht unterstuetzte Konstrukte (Flow-Listen,
+    Blockskalare, Verschachtelung, Zeilen ohne ':') machen das betroffene Feld
+    ungueltig: Es fehlt im Ergebnis, bei einem der Tag-Felder mit WARNUNG. Der
+    Block selbst wird in jedem Fall entfernt, nichts davon landet im Inhalt.
+    """
+    fields: dict[str, str | list[str]] = {}
+    seen: set[str] = set()
+    current: str | None = None
+
+    def invalid(key: str) -> None:
+        fields.pop(key, None)
+        if key in FRONTMATTER_TAG_FIELDS:
+            print(f"  WARNUNG: Frontmatter-Feld '{key}' in {source} nicht unterstuetzt, "
+                  "wird ignoriert.")
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key_match = _FRONTMATTER_KEY_LINE.fullmatch(line)
+        if key_match:
+            key, rest = key_match.group(1), key_match.group(2).strip()
+            if key in seen and key in FRONTMATTER_TAG_FIELDS:
+                print(f"  WARNUNG: Frontmatter-Feld '{key}' in {source} mehrfach angegeben, "
+                      "der letzte Wert gilt.")
+            seen.add(key)
+            if not rest:
+                fields[key] = []
+                current = key
+            elif rest[0] in "[{|>&*!":
+                invalid(key)
+                current = None
+            else:
+                fields[key] = _unquote(rest)
+                current = key
+            continue
+        list_match = _FRONTMATTER_LIST_LINE.fullmatch(line)
+        if list_match and current is not None and isinstance(fields.get(current), list):
+            fields[current].append(_unquote((list_match.group(1) or "").strip()))
+            continue
+        if current is not None:
+            invalid(current)
+            current = None
+    return fields
+
+
+def _split_tag_values(value: str) -> list[str]:
+    """Trennt einen Skalarwert an Kommas ausserhalb runder Klammern."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in value:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _frontmatter_tags(fields: dict[str, str | list[str]]) -> list[dict]:
+    """Leitet die BookStack-Tags aus den geparsten Feldern ab.
+
+    Feste Feldreihenfolge, darin die Reihenfolge der Werte. Werte werden
+    getrimmt, leere und doppelte (je Tag-Name) verworfen. Keine Laengenpruefung:
+    Werte ueber 191 Zeichen kuerzt BookStack selbst.
+    """
+    tags: list[dict] = []
+    for name in FRONTMATTER_TAG_FIELDS:
+        if name not in fields:
+            continue
+        value = fields[name]
+        if isinstance(value, list):
+            items = value
+        elif name in FRONTMATTER_SPLIT_FIELDS:
+            items = _split_tag_values(value)
+        else:
+            items = [value]
+        seen: set[str] = set()
+        for item in items:
+            item = item.strip()
+            if item and item not in seen:
+                seen.add(item)
+                tags.append({"name": name, "value": item})
+    return tags
+
+
+def read_frontmatter_tags(path: str) -> list[dict]:
+    """Liest die Tags aus dem Frontmatter einer Quelldatei.
+
+    [] ohne Frontmatter oder ohne Tag-Felder, sonst [{"name", "value"}, ...].
+    ValueError bei nicht geschlossenem Frontmatter. Warnungen des Parsers
+    erscheinen bei jedem Aufruf.
+    """
+    lines, _ = _split_frontmatter(Path(path).read_text(encoding="utf-8"), path)
+    if lines is None:
+        return []
+    return _frontmatter_tags(_parse_frontmatter(lines, path))
+
+
 def split_readme_into_sections(readme_path: str) -> tuple[str, str, list[dict]]:
     """Split README.md by H2 headings. Returns (book_name, description, sections)."""
-    content = Path(readme_path).read_text(encoding="utf-8")
+    content = read_source_text(readme_path)
     # Alles ab dem 'ignore-below'-Marker abschneiden (bleibt in der Quelldatei).
     content = content.split(BOOKSTACK_IGNORE_BELOW_MARKER, 1)[0]
     lines = content.split("\n")
@@ -210,12 +369,26 @@ def _section_ignored(section: dict) -> bool:
     return BOOKSTACK_IGNORE_MARKER in section.get("content", "")
 
 
+def _book_tags(product_tag: str, extra_tags: list[dict] | None = None) -> list[dict]:
+    """Tags des Buchs: product (je Kommawert), source, generated, danach extra_tags.
+
+    extra_tags sind die Tags aus dem YAML-Frontmatter der Quelldatei.
+    """
+    return [
+        *[{"name": "product", "value": t.strip()} for t in product_tag.split(",") if t.strip()],
+        {"name": "source", "value": "README.md"},
+        {"name": "generated", "value": datetime.now().strftime("%Y-%m-%d")},
+        *(extra_tags or []),
+    ]
+
+
 def build_data_json(
     book_name: str, description: str, sections: list[dict],
     product_tag: str, instance_id: str,
     attachment_files: list[dict] | None = None,
     images: dict[str, dict] | None = None,
     datei_anhaenge: dict[str, dict] | None = None,
+    frontmatter_tags: list[dict] | None = None,
 ) -> dict:
     """Build the BookStack Portable ZIP data.json structure.
 
@@ -227,6 +400,9 @@ def build_data_json(
     ``datei_anhaenge`` does the same for links to local non-Markdown files
     (``_collect_local_attachments``): they become page attachments, and the link
     turns into ``[[bsexport:attachment:<id>]]``.
+
+    ``frontmatter_tags`` (aus ``read_frontmatter_tags``) werden hinter den
+    Buch-Tags product/source/generated angehaengt.
     """
     attachment_files = attachment_files or []
     images = images or {}
@@ -304,11 +480,7 @@ def build_data_json(
             "name": book_name,
             "description_html": desc_html,
             "pages": pages,
-            "tags": [
-                *[{"name": "product", "value": t.strip()} for t in product_tag.split(",") if t.strip()],
-                {"name": "source", "value": "README.md"},
-                {"name": "generated", "value": datetime.now().strftime("%Y-%m-%d")},
-            ],
+            "tags": _book_tags(product_tag, frontmatter_tags),
         },
     }
 
@@ -1280,11 +1452,12 @@ def parse_page_target(text: str) -> tuple[str, int]:
 def read_single_page(path: str) -> tuple[str, str]:
     """Liest eine Quelldatei als Einzelseite. Gibt (seitenname, markdown) zurueck.
 
-    Alles ab dem 'ignore-below'-Marker wird abgeschnitten. Die erste Zeile mit
-    '# ' liefert den Seitennamen und wird aus dem Markdown entfernt; ohne H1
-    dient der Dateiname (ohne Endung) als Seitenname.
+    Ein YAML-Frontmatter am Dateianfang wird entfernt (ValueError, wenn es nicht
+    geschlossen ist). Alles ab dem 'ignore-below'-Marker wird abgeschnitten. Die
+    erste Zeile mit '# ' liefert den Seitennamen und wird aus dem Markdown
+    entfernt; ohne H1 dient der Dateiname (ohne Endung) als Seitenname.
     """
-    content = Path(path).read_text(encoding="utf-8")
+    content = read_source_text(path)
     content = content.split(BOOKSTACK_IGNORE_BELOW_MARKER, 1)[0]
     lines = content.split("\n")
 
@@ -1372,24 +1545,35 @@ def _find_page_in_target(pages: list[dict], name: str,
 
 def create_single_page(base_url: str, headers: dict, name: str, markdown: str,
                        book_id: int | None = None,
-                       chapter_id: int | None = None) -> dict:
+                       chapter_id: int | None = None,
+                       tags: list[dict] | None = None) -> dict:
     """Legt eine Einzelseite an, im Kapitel (chapter_id) oder sonst direkt im Buch.
 
-    Die Nutzlast enthaelt bewusst weder priority noch tags und je nach Ziel nur
-    chapter_id oder book_id; chapter_id hat Vorrang.
+    Die Nutzlast enthaelt bewusst keine priority und je nach Ziel nur chapter_id
+    oder book_id; chapter_id hat Vorrang. tags werden nur bei nicht leerer Liste
+    gesendet.
     """
     url = urljoin(base_url, "/api/pages")
     payload = ({"chapter_id": chapter_id} if chapter_id is not None
                else {"book_id": book_id})
     payload.update({"name": name, "markdown": markdown})
+    if tags:
+        payload["tags"] = tags
     return _api_json("POST", url, headers, payload)
 
 
 def update_single_page(base_url: str, headers: dict, page_id: int,
-                       name: str, markdown: str) -> dict:
-    """Aktualisiert Name und Inhalt einer Einzelseite; priority und tags bleiben unberuehrt."""
+                       name: str, markdown: str,
+                       tags: list[dict] | None = None) -> dict:
+    """Aktualisiert Name und Inhalt einer Einzelseite; die priority bleibt unberuehrt.
+
+    Ohne tags (None oder leer) fehlt der Schluessel in der Anfrage, und BookStack
+    laesst die Tags der Seite stehen. Mit tags ersetzt die Liste alle Tags.
+    """
     url = urljoin(base_url, f"/api/pages/{page_id}")
     payload = {"name": name, "markdown": markdown}
+    if tags:
+        payload["tags"] = tags
     return _api_json("PUT", url, headers, payload)
 
 
@@ -1404,10 +1588,17 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
     Gibt {"id", "slug", "url"}
     zurueck, die URL relativ als /books/<buch-slug>/page/<seiten-slug>. Wirft
     ValueError bei <!-- bookstack:ignore --> oder Seitenname 'Inhaltsverzeichnis'
-    (vor jedem API-Aufruf) und LookupError bei fehlendem Buch/Kapitel oder
-    mehrdeutiger Zielseite; HTTPError wird durchgereicht.
+    (vor jedem API-Aufruf), ebenso bei nicht geschlossenem YAML-Frontmatter, und
+    LookupError bei fehlendem Buch/Kapitel oder mehrdeutiger Zielseite;
+    HTTPError wird durchgereicht.
+
+    Die Tags kommen aus dem Frontmatter der Quelldatei. Das erste Schreiben der
+    Seite sendet sie mit (ersetzt alle Tags der Seite), sofern mindestens einer
+    entsteht; sonst bleiben die Tags der Seite unveraendert. Das zweite PUT
+    (Links umschreiben) sendet keine Tags.
     """
     name, markdown = read_single_page(source_path)
+    tags = read_frontmatter_tags(source_path)
 
     # Der Einzelseiten-Modus kennt weder ignorierte Abschnitte noch ein Inhaltsverzeichnis.
     if BOOKSTACK_IGNORE_MARKER in markdown:
@@ -1444,12 +1635,15 @@ def publish_single_page(base_url: str, headers: dict, source_path: str,
     pages = get_pages_in_book(base_url, headers, book_id)
     existing = _find_page_in_target(pages, name, chapter_id)
     if existing is not None:
-        page = update_single_page(base_url, headers, existing["id"], name, markdown)
+        page = update_single_page(base_url, headers, existing["id"], name, markdown,
+                                  tags=tags)
         print(f"    Updated: {name} (ID {page['id']})")
     else:
         page = create_single_page(base_url, headers, name, markdown,
-                                  book_id=book_id, chapter_id=chapter_id)
+                                  book_id=book_id, chapter_id=chapter_id, tags=tags)
         print(f"    Created: {name} (ID {page['id']})")
+    if tags:
+        print(f"    Tags: {len(tags)} from frontmatter")
 
     # Zweiter Durchgang nach dem Muster von Step 5 in publish_to_bookstack, fuer genau
     # eine Seite: Bilder und Dateien brauchen die Seiten-ID (uploaded_to), die es erst
@@ -1556,8 +1750,13 @@ def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
         if candidate.is_file():
             link_map_raw = candidate.read_text(encoding="utf-8")
     link_map = _parse_link_map(link_map_raw)
-    link_targets = (_resolve_link_map_targets(link_map, base_url, headers, Path.cwd())
-                    if link_map else None)
+    # Eine Link-Map-Datei mit nicht geschlossenem Frontmatter bricht den Lauf ab.
+    try:
+        link_targets = (_resolve_link_map_targets(link_map, base_url, headers, Path.cwd())
+                        if link_map else None)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     unresolved: list[str] = []
 
     # 6. Veroeffentlichen.
@@ -1660,8 +1859,13 @@ def main():
         _main_einzelseite(args, readme_path)
         return
 
-    # 1. Parse and split README
-    book_name, description, sections = split_readme_into_sections(str(readme_path))
+    # 1. Parse and split README (YAML-Frontmatter ist dabei bereits entfernt)
+    try:
+        book_name, description, sections = split_readme_into_sections(str(readme_path))
+        frontmatter_tags = read_frontmatter_tags(str(readme_path))
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     if args.book_name:
         book_name = args.book_name
 
@@ -1673,6 +1877,8 @@ def main():
     print(f"Product tag(s): {product_tag}")
     print(f"Instance ID: {instance_id}")
     print(f"Pages: {len(page_sections)}")
+    if frontmatter_tags:
+        print(f"Frontmatter tags: {len(frontmatter_tags)}")
 
     # 1b. Cross-book link rewriting: ](other.md) -> ](/books/<slug>)
     link_map_raw = args.link_map or ""
@@ -1690,8 +1896,13 @@ def main():
         api_secret = os.environ.get("BOOKSTACK_TOKEN_SECRET", "")
         api_headers = (_api_headers(api_id, api_secret, args.user_agent)
                        if api_url and api_id and api_secret else None)
-        targets = _resolve_link_map_targets(
-            link_map, api_url or None, api_headers, Path.cwd())
+        # Eine Link-Map-Datei mit nicht geschlossenem Frontmatter bricht den Lauf ab.
+        try:
+            targets = _resolve_link_map_targets(
+                link_map, api_url or None, api_headers, Path.cwd())
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
         unresolved: list[str] = []
         for section in sections:
             section["content"] = _rewrite_cross_book_links(
@@ -1742,7 +1953,8 @@ def main():
                  **{i["name"]: i["bytes"] for i in images.values()},
                  **{a["name"]: a["bytes"] for a in datei_anhaenge.values()}}
     data = build_data_json(book_name, description, sections, product_tag, instance_id,
-                           zip_attachment_files, images, datei_anhaenge)
+                           zip_attachment_files, images, datei_anhaenge,
+                           frontmatter_tags)
     output_path = create_zip(data, args.output, zip_files)
     zip_size = Path(output_path).stat().st_size
     print(f"ZIP created: {output_path} ({zip_size:,} bytes)")
@@ -1765,11 +1977,7 @@ def main():
 
         desc_html = _description_to_html(description)
 
-        tags = [
-            *[{"name": "product", "value": t.strip()} for t in product_tag.split(",") if t.strip()],
-            {"name": "source", "value": "README.md"},
-            {"name": "generated", "value": datetime.now().strftime("%Y-%m-%d")},
-        ]
+        tags = _book_tags(product_tag, frontmatter_tags)
 
         # Build pages list (without TOC, with download section for attachments)
         pages_data: list[dict] = []

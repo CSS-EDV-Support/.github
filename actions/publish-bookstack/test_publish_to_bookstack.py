@@ -43,6 +43,49 @@ PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
 
+# Frontmatter der beiden Praxisbeispiele (Repo AurumX-ERPConnectors, Stand 27.11.2026).
+KB_FRONTMATTER = (
+    "---\n"
+    'title: "Grafiken: Prozessablauf von der WinLine bis ins aurumX-Frontend"\n'
+    'description: "Beschreibt, wie Grafiken aus mesonic WinLine über den aurumX '
+    'ERP-Connector und das aurumX-Backend ins Frontend gelangen."\n'
+    "article-type: Konzept, Konfiguration, Problembehandlung\n"
+    "audience: Support, Implementierung, Administration\n"
+    "applies-to:\n"
+    "  - aurumX ERP-Connector\n"
+    "  - aurumX Backend\n"
+    "  - aurumX Frontend\n"
+    "  - mesonic WinLine\n"
+    "updated: 2026-11-27\n"
+    "---\n"
+)
+EXT_FRONTMATTER = (
+    "---\n"
+    'title: "Bilder im aurumX-Portal: So gelangen Ihre Grafiken aus der WinLine ins Portal"\n'
+    'description: "Anwenderhilfe: Wie Bilder für Konten und Artikel ins aurumX-Portal kommen."\n'
+    "audience: Anwenderinnen und Anwender (WinLine, aurumX Backend, aurumX Portal)\n"
+    "updated: 2026-11-27\n"
+    "---\n"
+)
+KB_TAGS = [
+    {"name": "audience", "value": "Support"},
+    {"name": "audience", "value": "Implementierung"},
+    {"name": "audience", "value": "Administration"},
+    {"name": "article-type", "value": "Konzept"},
+    {"name": "article-type", "value": "Konfiguration"},
+    {"name": "article-type", "value": "Problembehandlung"},
+    {"name": "applies-to", "value": "aurumX ERP-Connector"},
+    {"name": "applies-to", "value": "aurumX Backend"},
+    {"name": "applies-to", "value": "aurumX Frontend"},
+    {"name": "applies-to", "value": "mesonic WinLine"},
+    {"name": "updated", "value": "2026-11-27"},
+]
+EXT_TAGS = [
+    {"name": "audience",
+     "value": "Anwenderinnen und Anwender (WinLine, aurumX Backend, aurumX Portal)"},
+    {"name": "updated", "value": "2026-11-27"},
+]
+
 
 class HeadingSlugTests(unittest.TestCase):
     def test_matches_github_for_plain_heading(self):
@@ -435,6 +478,22 @@ class ReadSinglePageTests(unittest.TestCase):
         name, _ = self._lesen("y.md", "Text\n<!-- bookstack:ignore-below -->\n# Spät\n")
         self.assertEqual(name, "y")
 
+    def test_frontmatter_is_not_in_markdown(self):
+        self.assertEqual(
+            self._lesen("seite.md", KB_FRONTMATTER + "\n# Grafiken\n\n**Gilt für:** x\n"),
+            ("Grafiken", "**Gilt für:** x"))
+
+    def test_frontmatter_with_crlf_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfad = Path(tmp) / "seite.md"
+            pfad.write_bytes((EXT_FRONTMATTER + "# Bilder\n\nText\n")
+                             .replace("\n", "\r\n").encode("utf-8"))
+            self.assertEqual(pub.read_single_page(str(pfad)), ("Bilder", "Text"))
+
+    def test_unclosed_frontmatter_raises(self):
+        with self.assertRaises(ValueError):
+            self._lesen("seite.md", "---\ntitle: x\n# A\nText\n")
+
 
 class SinglePageHeadingMapTests(unittest.TestCase):
     MD = ("Intro\n\n## Überblick\ntext\n\n### Zugriff einrichten\ntext\n\n"
@@ -718,6 +777,19 @@ class SinglePageWriteTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(schreibend[0]["payload"], {"name": "Seite A", "markdown": "Neu"})
         self.assertEqual(ergebnis["id"], 12)
 
+    def test_create_and_update_send_tags(self):
+        fake = self._fake()
+        tags = [{"name": "updated", "value": "2026-11-27"}]
+        pub.create_single_page("https://bs", {}, "A", "T", book_id=977, tags=tags)
+        pub.update_single_page("https://bs", {}, 12, "A", "T", tags=tags)
+        self.assertEqual([a["payload"]["tags"] for a in fake.schreibende()], [tags, tags])
+
+    def test_empty_tags_are_not_sent(self):
+        fake = self._fake()
+        pub.create_single_page("https://bs", {}, "A", "T", book_id=977, tags=[])
+        pub.update_single_page("https://bs", {}, 12, "A", "T", tags=[])
+        self.assertEqual(["tags" in a["payload"] for a in fake.schreibende()], [False, False])
+
 
 class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
     BUCH = {"id": 977, "slug": "testbuch"}
@@ -863,6 +935,36 @@ class PublishSinglePageTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertEqual(len(schreibend), 1)
         self.assertEqual(schreibend[0]["payload"]["markdown"], "Text")
 
+    def test_frontmatter_becomes_tags_on_new_page(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle(KB_FRONTMATTER + "# Seite A\n\nText\n"),
+                              ("book", 977))
+        nutzlast = fake.schreibende()[0]["payload"]
+        self.assertEqual(nutzlast["markdown"], "Text")
+        self.assertEqual(nutzlast["tags"], KB_TAGS)
+        self.assertIn("    Tags: 11 from frontmatter\n", self.ausgabe)
+
+    def test_frontmatter_becomes_tags_on_update(self):
+        fake = self._fake(books=[self.BUCH], pages=[self.SEITE_A])
+        self._veroeffentliche(self._quelle(EXT_FRONTMATTER + "# Seite A\n\nText\n"),
+                              ("book", 977))
+        schreibend = fake.schreibende()
+        self.assertEqual((schreibend[0]["method"], schreibend[0]["payload"]["tags"]),
+                         ("PUT", EXT_TAGS))
+
+    def test_frontmatter_without_tag_fields_sends_no_tags(self):
+        fake = self._fake(books=[self.BUCH], pages=[self.SEITE_A])
+        self._veroeffentliche(self._quelle("---\ntitle: T\n---\n# Seite A\n\nText\n"),
+                              ("book", 977))
+        self.assertEqual(fake.schreibende()[0]["payload"], {"name": "Seite A", "markdown": "Text"})
+        self.assertNotIn("Tags:", self.ausgabe)
+
+    def test_unclosed_frontmatter_raises_before_api(self):
+        fake = self._fake(books=[self.BUCH])
+        with self.assertRaises(ValueError):
+            self._veroeffentliche(self._quelle("---\naudience: A\n# Seite A\n"), ("book", 977))
+        self.assertEqual(fake.aufrufe, [])
+
 
 class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCase):
     """Zweiter Durchgang von publish_single_page: Bilder, Dateien, Sprungmarken."""
@@ -964,6 +1066,13 @@ class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCa
         self.assertIn("[Muster](/attachments/31)", markdown)
         self.assertIn("[hin](#bkmrk-teil)", markdown)
 
+    def test_second_put_sends_no_tags(self):
+        fake = self._fake(books=[self.BUCH])
+        self._veroeffentliche(self._quelle(
+            KB_FRONTMATTER + "# Seite A\n\n## Überblick\n\n[hin](#überblick)\n"))
+        zugriffe = self._seitenzugriffe(fake)
+        self.assertEqual(["tags" in a["payload"] for a in zugriffe], [True, False])
+
 
 # Gültige Zugangsdaten für main(); der Host ist ein reservierter Testname (.test), nie echt.
 GUELTIGE_ENV = {
@@ -981,6 +1090,7 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
     """
     BUCH = {"id": 977, "name": "Testbuch", "slug": "testbuch"}
     QUELLE = "# Seite A\n\nText\n"
+    BUCH_QUELLE = KB_FRONTMATTER + "\n# Buch\n\nIntro\n\n## Teil\n\nText\n"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1117,6 +1227,27 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
         self.assertIn("Anker im Zielbuch nicht gefunden, Link zeigt auf den Buchanfang: "
                       "andere.md#gibt-es-nicht", out)
 
+    def test_unclosed_frontmatter_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH])
+        self._quelle("---\naudience: A\n# Seite A\n\nText\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: YAML frontmatter in README.md is not closed", err)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_unclosed_frontmatter_in_linked_file_exits_with_1(self):
+        fake = self._fake(books=[self.BUCH])
+        (self.verz / "andere.md").write_text("---\ntitle: x\n# Anderes Buch\n",
+                                             encoding="utf-8")
+        self._quelle("# Seite A\n\n[X](andere.md#a)\n")
+        code, out, err = self._starte("--upload", "--page-target", "book:977",
+                                      "--link-map", "andere.md = Anderes Buch")
+        self.assertEqual(code, 1)
+        # _resolve_link_map_targets uebergibt Path.cwd() / "andere.md", also einen absoluten Pfad.
+        self.assertIn("Error: YAML frontmatter in ", err)
+        self.assertIn("andere.md is not closed", err)
+        self.assertEqual(fake.schreibende(), [])
+
     def test_not_found_exits_with_1(self):
         fake = self._fake(books=[self.BUCH])
         code, out, err = self._starte("--upload", "--page-target", "book:1")
@@ -1145,6 +1276,51 @@ class MainEinzelseitenModusTests(EinzelseitenApiTestMixin, unittest.TestCase):
             code, out, err = self._starte("--output", str(self.verz / "x.zip"))
         self.assertIsNone(code)
         self.assertTrue((self.verz / "x.zip").is_file())
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_book_mode_zip_has_tags_and_no_frontmatter(self):
+        fake = self._fake()
+        self._quelle(self.BUCH_QUELLE)
+        code, out, err = self._starte("--output", str(self.verz / "x.zip"))
+        self.assertIsNone(code)
+        with zipfile.ZipFile(self.verz / "x.zip") as zf:
+            buch = pub.json.loads(zf.read("data.json"))["book"]
+        self.assertEqual(buch["description_html"], "<p>Intro</p>")
+        self.assertEqual(buch["tags"][3:], KB_TAGS)
+        self.assertNotIn("applies-to", pub.json.dumps(buch["pages"], ensure_ascii=False))
+        self.assertIn("Frontmatter tags: 11", out)
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_book_mode_upload_sends_frontmatter_tags(self):
+        self._fake()
+        self._quelle(self.BUCH_QUELLE)
+        with mock.patch.object(pub, "publish_to_bookstack", return_value=1) as veroeffentlichen:
+            code, out, err = self._starte("--upload", "--output", str(self.verz / "x.zip"))
+        self.assertIsNone(code)
+        args = veroeffentlichen.call_args.args
+        self.assertEqual(args[3], "<p>Intro</p>")   # description_html
+        self.assertEqual(args[4][3:], KB_TAGS)      # tags
+
+    def test_book_mode_unclosed_frontmatter_exits_with_1(self):
+        fake = self._fake()
+        self._quelle("---\naudience: A\n# Buch\n\n## Teil\nText\n")
+        code, out, err = self._starte("--output", str(self.verz / "x.zip"))
+        self.assertEqual(code, 1)
+        self.assertIn("Error: YAML frontmatter in README.md is not closed", err)
+        self.assertFalse((self.verz / "x.zip").exists())
+        self.assertEqual(fake.aufrufe, [])
+
+    def test_book_mode_unclosed_frontmatter_in_linked_file_exits_with_1(self):
+        fake = self._fake()
+        (self.verz / "andere.md").write_text("---\ntitle: x\n# Anderes Buch\n",
+                                             encoding="utf-8")
+        self._quelle("# Buch\n\n## Teil\n\n[X](andere.md#a)\n")
+        code, out, err = self._starte("--output", str(self.verz / "x.zip"),
+                                      "--link-map", "andere.md = Anderes Buch")
+        self.assertEqual(code, 1)
+        self.assertIn("Error: YAML frontmatter in ", err)
+        self.assertIn("andere.md is not closed", err)
+        self.assertFalse((self.verz / "x.zip").exists())
         self.assertEqual(fake.aufrufe, [])
 
 
@@ -1275,6 +1451,198 @@ class CrossBookLinkTests(unittest.TestCase):
                 {"docs/ziel.md": "MESO Zielbuch"}, "https://bs", {"Authorization": "x"}, self.root)
         self.assertEqual(pub._rewrite_cross_book_links("[x](ziel.md#suchindex)", targets),
                          "[x](/books/meso-zielbuch/page/betrieb#bkmrk-suchindex)")
+
+
+class SplitFrontmatterTests(unittest.TestCase):
+    def test_without_frontmatter_text_is_unchanged(self):
+        text = "# Titel\n\nText\n---\nmehr\n"
+        self.assertEqual(pub._split_frontmatter(text, "x.md"), (None, text))
+
+    def test_frontmatter_is_removed(self):
+        self.assertEqual(pub._split_frontmatter("---\na: 1\nb: 2\n---\n# T\n", "x.md"),
+                         (["a: 1", "b: 2"], "# T\n"))
+
+    def test_dots_close_frontmatter(self):
+        self.assertEqual(pub._split_frontmatter("---\na: 1\n...\nRest", "x.md"),
+                         (["a: 1"], "Rest"))
+
+    def test_trailing_whitespace_on_delimiters(self):
+        self.assertEqual(pub._split_frontmatter("---  \na: 1\n---\t\nRest", "x.md"),
+                         (["a: 1"], "Rest"))
+
+    def test_empty_block_is_removed(self):
+        self.assertEqual(pub._split_frontmatter("---\n---\n# T", "x.md"), ([], "# T"))
+
+    def test_later_horizontal_rule_is_kept(self):
+        _, rest = pub._split_frontmatter("---\na: 1\n---\nText\n\n---\n\nmehr", "x.md")
+        self.assertEqual(rest, "Text\n\n---\n\nmehr")
+
+    def test_bom_before_frontmatter_is_removed(self):
+        self.assertEqual(pub._split_frontmatter("﻿---\na: 1\n---\nRest", "x.md"),
+                         (["a: 1"], "Rest"))
+
+    def test_bom_without_frontmatter_is_kept(self):
+        self.assertEqual(pub._split_frontmatter("﻿# T", "x.md"), (None, "﻿# T"))
+
+    def test_frontmatter_must_start_on_first_line(self):
+        text = "\n---\na: 1\n---\n"
+        self.assertEqual(pub._split_frontmatter(text, "x.md"), (None, text))
+
+    def test_unclosed_frontmatter_raises(self):
+        with self.assertRaisesRegex(ValueError, r"YAML frontmatter in x\.md is not closed"):
+            pub._split_frontmatter("---\na: 1\n# T\n", "x.md")
+
+
+class SplitReadmeFrontmatterTests(unittest.TestCase):
+    def _datei(self, inhalt: str) -> str:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pfad = Path(tmp.name) / "README.md"
+        pfad.write_text(inhalt, encoding="utf-8")
+        return str(pfad)
+
+    def test_frontmatter_not_in_book_description(self):
+        name, beschreibung, abschnitte = pub.split_readme_into_sections(
+            self._datei(KB_FRONTMATTER + "\n# Buch\n\nIntro\n\n## Teil\nText\n"))
+        self.assertEqual((name, beschreibung), ("Buch", "Intro"))
+        self.assertEqual(abschnitte, [{"title": "Teil", "content": "Text"}])
+
+    def test_heading_map_ignores_frontmatter(self):
+        rumpf = "# Buch\n\n## Betrieb\n\n### Suchindex\n\nText\n"
+        # Ein YAML-Kommentar der Form '## ...' waere ohne Entfernen ein eigener Abschnitt.
+        frontmatter = KB_FRONTMATTER.replace("updated:", "## Entwurf\nupdated:")
+        karte = pub._load_heading_map_of_file(Path(self._datei(frontmatter + rumpf)))
+        self.assertEqual(karte, pub._load_heading_map_of_file(Path(self._datei(rumpf))))
+        self.assertNotIn("entwurf", karte)
+
+
+def _parse(zeilen: list[str]) -> tuple[dict, str]:
+    """Parst Frontmatter-Zeilen; liefert (felder, stdout)."""
+    ausgabe = io.StringIO()
+    with contextlib.redirect_stdout(ausgabe):
+        felder = pub._parse_frontmatter(zeilen, "x.md")
+    return felder, ausgabe.getvalue()
+
+
+class ParseFrontmatterTests(unittest.TestCase):
+    def test_kb_example(self):
+        zeilen, _ = pub._split_frontmatter(KB_FRONTMATTER, "kb.md")
+        felder, ausgabe = _parse(zeilen)
+        self.assertEqual(ausgabe, "")
+        self.assertEqual(felder["title"],
+                         "Grafiken: Prozessablauf von der WinLine bis ins aurumX-Frontend")
+        self.assertEqual(felder["audience"], "Support, Implementierung, Administration")
+        self.assertEqual(felder["applies-to"], ["aurumX ERP-Connector", "aurumX Backend",
+                                                "aurumX Frontend", "mesonic WinLine"])
+        self.assertEqual(felder["updated"], "2026-11-27")
+
+    def test_quotes_are_removed(self):
+        felder, _ = _parse(['a: "x \\"y\\" \\\\ z"', "b: 'it''s'", 'c: "Ä: ö"'])
+        self.assertEqual(felder, {"a": 'x "y" \\ z', "b": "it's", "c": "Ä: ö"})
+
+    def test_unquoted_value_with_colon(self):
+        self.assertEqual(_parse(["audience: Support: Level 2"])[0],
+                         {"audience": "Support: Level 2"})
+
+    def test_list_without_indent_and_quoted_items(self):
+        felder, _ = _parse(["applies-to:", '- "A, B"', "- 'C'", "-   D  "])
+        self.assertEqual(felder, {"applies-to": ["A, B", "C", "D"]})
+
+    def test_list_key_without_items(self):
+        felder, ausgabe = _parse(["applies-to:", "updated: x"])
+        self.assertEqual((felder, ausgabe), ({"applies-to": [], "updated": "x"}, ""))
+
+    def test_empty_lines_and_comments_are_skipped(self):
+        felder, _ = _parse(["", "# Kommentar", "  # eingerueckt", "updated: x"])
+        self.assertEqual(felder, {"updated": "x"})
+
+    def test_inline_comment_is_kept(self):
+        self.assertEqual(_parse(["audience: A # B"])[0], {"audience": "A # B"})
+
+    def test_unsupported_tag_field_warns_and_is_dropped(self):
+        for zeilen in (["audience: [A, B]"], ["audience: |", "  Text"],
+                       ["applies-to:", "  sub: x"], ["audience: A", "- B"]):
+            with self.subTest(zeilen=zeilen):
+                felder, ausgabe = _parse(zeilen + ["updated: x"])
+                self.assertEqual(felder, {"updated": "x"})
+                self.assertIn("WARNUNG", ausgabe)
+                self.assertIn("x.md", ausgabe)
+                self.assertIn(zeilen[0].split(":")[0], ausgabe)
+
+    def test_unsupported_other_field_is_silent(self):
+        felder, ausgabe = _parse(["title: |", "  lang", "foo: [1]", "- lose", "updated: x"])
+        self.assertEqual((felder.get("updated"), "title" in felder, ausgabe), ("x", False, ""))
+
+    def test_duplicate_tag_field_last_wins_with_warning(self):
+        felder, ausgabe = _parse(["updated: 1", "updated: 2"])
+        self.assertEqual(felder, {"updated": "2"})
+        self.assertIn("WARNUNG", ausgabe)
+
+
+class FrontmatterTagsTests(unittest.TestCase):
+    def _tags(self, frontmatter: str) -> list[dict]:
+        zeilen, _ = pub._split_frontmatter(frontmatter, "x.md")
+        return pub._frontmatter_tags(pub._parse_frontmatter(zeilen, "x.md"))
+
+    def test_examples(self):
+        self.assertEqual(self._tags(KB_FRONTMATTER), KB_TAGS)
+        self.assertEqual(self._tags(EXT_FRONTMATTER), EXT_TAGS)
+
+    def test_split_respects_parentheses(self):
+        self.assertEqual(pub._split_tag_values("A (x, y), B"), ["A (x, y)", "B"])
+        self.assertEqual(pub._split_tag_values("A (x (y, z)), B"), ["A (x (y, z))", "B"])
+        self.assertEqual(pub._split_tag_values("A), B"), ["A)", "B"])
+
+    def test_trim_empty_and_duplicates(self):
+        self.assertEqual(pub._frontmatter_tags({"audience": " A, , A ,B "}),
+                         [{"name": "audience", "value": "A"},
+                          {"name": "audience", "value": "B"}])
+
+    def test_list_items_are_not_split(self):
+        self.assertEqual(pub._frontmatter_tags({"article-type": ["A, B"]}),
+                         [{"name": "article-type", "value": "A, B"}])
+
+    def test_updated_is_not_split(self):
+        self.assertEqual(pub._frontmatter_tags({"updated": "2026-11-27, 2026-11-28"}),
+                         [{"name": "updated", "value": "2026-11-27, 2026-11-28"}])
+
+    def test_fixed_order_and_other_fields_ignored(self):
+        felder = {"updated": "u", "title": "T", "description": "D", "foo": "f",
+                  "applies-to": ["p"], "audience": "a"}
+        self.assertEqual([t["name"] for t in pub._frontmatter_tags(felder)],
+                         ["audience", "applies-to", "updated"])
+
+    def test_long_value_is_not_truncated(self):
+        self.assertEqual(pub._frontmatter_tags({"updated": "x" * 250})[0]["value"], "x" * 250)
+
+    def test_read_frontmatter_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfad = Path(tmp) / "a.md"
+            pfad.write_text(KB_FRONTMATTER + "# A\n", encoding="utf-8")
+            self.assertEqual(pub.read_frontmatter_tags(str(pfad)), KB_TAGS)
+            pfad.write_text("# A\n", encoding="utf-8")
+            self.assertEqual(pub.read_frontmatter_tags(str(pfad)), [])
+            pfad.write_text("---\ntitle: T\n---\n# A\n", encoding="utf-8")
+            self.assertEqual(pub.read_frontmatter_tags(str(pfad)), [])
+            pfad.write_text("---\naudience: A\n# A\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                pub.read_frontmatter_tags(str(pfad))
+
+
+class BookTagsTests(unittest.TestCase):
+    def test_book_tags_without_extras_unchanged(self):
+        self.assertEqual([t["name"] for t in pub._book_tags("A, B")],
+                         ["product", "product", "source", "generated"])
+
+    def test_book_tags_append_frontmatter_tags(self):
+        tags = pub._book_tags("A", EXT_TAGS)
+        self.assertEqual([t["name"] for t in tags[:3]], ["product", "source", "generated"])
+        self.assertEqual(tags[3:], EXT_TAGS)
+
+    def test_build_data_json_appends_frontmatter_tags(self):
+        data = build_data_json("Buch", "", [{"title": "S", "content": "x"}], "p", "i",
+                               frontmatter_tags=KB_TAGS)
+        self.assertEqual(data["book"]["tags"][3:], KB_TAGS)
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ Mit `page-target` veröffentlicht die Action genau eine Markdown-Datei als eine 
 - Der Seitenname stammt aus der ersten H1-Überschrift der Datei, ohne H1 aus dem Dateinamen (ohne Endung). Die H1-Zeile selbst gehört nicht zum Seiteninhalt; der gesamte Rest der Datei wird zum Inhalt der einen Seite.
 - Gibt es im Ziel bereits eine Seite mit diesem Namen, wird sie aktualisiert, sonst neu angelegt.
 - Es wird keine ZIP-Datei erzeugt: Der Schritt `Upload ZIP artifact` entfällt, der Output `zip-path` bleibt leer.
-- Sortierung und Tags der Seite werden nicht geändert.
+- Die Sortierung der Seite wird nicht geändert. Tags werden nur aus dem YAML-Frontmatter gesetzt (siehe unten).
 - Es wird nie gelöscht.
 
 Pro Aufruf wird eine Seite veröffentlicht; mehrere Seiten entsprechen mehreren Aufrufen der Action, jeweils mit eigenem `readme-path`:
@@ -82,6 +82,34 @@ Pro Aufruf wird eine Seite veröffentlicht; mehrere Seiten entsprechen mehreren 
 - `upload` muss auf `'true'` bleiben (Standard), sonst bricht der Schritt mit Fehler ab.
 - `<!-- bookstack:ignore -->` und Seitenname 'Inhaltsverzeichnis' sind im Einzelseiten-Modus nicht erlaubt; ignore-below funktioniert wie gewohnt.
 - Bekannte Konsequenz: Wird die H1 umbenannt, entsteht eine neue Seite; die alte bleibt stehen und muss von Hand gelöscht werden, weil der Modus nie löscht.
+
+#### YAML-Frontmatter
+
+Ein YAML-Frontmatter am Anfang einer Markdown-Datei wird nie veröffentlicht, in keinem Modus: Er erscheint weder auf einer Seite noch in der Buchbeschreibung. Das gilt auch für Dateien, die per `link-map` referenziert werden. Vier Felder werden dabei zu BookStack-Tags.
+
+- **Erkennung:** Die erste Zeile der Datei ist `---`, das Ende ist die nächste Zeile `---` oder `...`. Fehlt der Abschluss, bricht die Action mit einer Fehlermeldung ab, bevor sie etwas in BookStack schreibt. Eine Datei, die mit einer horizontalen Linie `---` beginnt, hat damit ebenfalls ein Frontmatter: Alles bis zum nächsten `---` wird entfernt.
+- **Tags:** Ausgewertet werden nur `audience`, `article-type`, `applies-to` und `updated`. Sie werden zu Tags mit demselben Namen. Alle anderen Felder (`title`, `description` usw.) werden ignoriert und erzeugen weder Tag noch Warnung.
+- **Werte:** Bei `audience`, `article-type` und `applies-to` wird ein einzelner Wert an Kommas außerhalb runder Klammern getrennt, jeder Teil wird ein Tag. Eine YAML-Liste (`- eintrag`) ergibt je Eintrag einen Tag, ohne weitere Trennung. `updated` ergibt einen Tag, der Wert bleibt unverändert. Leere und doppelte Werte entfallen.
+- **Unterstützte Schreibweise:** `schluessel: wert` (auch in `"…"` oder `'…'`) und Blocklisten. Alles andere in einem der vier Felder (`[a, b]`, `|`, `>`, Verschachtelung) wird mit einer Warnung ignoriert. Der Frontmatter selbst wird in jedem Fall entfernt.
+- **Länge:** BookStack kürzt Tag-Namen und -Werte auf 191 Zeichen. Die Action prüft das nicht.
+
+Beispiel:
+
+```yaml
+---
+title: "Grafiken: Prozessablauf"
+audience: Support, Administration
+applies-to:
+  - mesonic WinLine
+  - aurumX Backend
+updated: 2026-11-27
+---
+```
+
+Das ergibt die Tags `audience` = `Support`, `audience` = `Administration`, `applies-to` = `mesonic WinLine`, `applies-to` = `aurumX Backend` und `updated` = `2026-11-27`. `title` bleibt unberücksichtigt.
+
+- **Einzelseiten-Modus:** Entsteht mindestens ein Tag, ersetzen diese Tags beim Schreiben der Seite alle bisherigen Tags der Seite. Entsteht keiner, bleiben die Tags der Seite unverändert. Bekannte Konsequenz: Werden später alle vier Felder aus dem Frontmatter entfernt, bleiben die zuletzt gesetzten Tags an der Seite stehen und müssen von Hand gelöscht werden.
+- **Buchmodus:** Die Tags kommen zu `product`, `source` und `generated` des Buchs dazu, im Upload wie im ZIP.
 
 ## Workflow-Templates
 
