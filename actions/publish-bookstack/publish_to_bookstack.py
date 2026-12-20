@@ -30,6 +30,7 @@ import json
 import os
 import re
 import sys
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -507,21 +508,50 @@ def _api_headers(token_id: str, token_secret: str, user_agent: str) -> dict:
     }
 
 
+# BookStack drosselt je API-Token (Standard: 180 Anfragen je Minute). Laeufe, die
+# gleichzeitig mit demselben Token publizieren, teilen sich dieses Kontingent.
+RATE_LIMIT_ATTEMPTS = 8
+RATE_LIMIT_MAX_WAIT = 120
+
+
+def _rate_limit_wait(error: HTTPError, attempt: int) -> int:
+    """Wartezeit in Sekunden nach einem 429: Retry-After, sonst zunehmend."""
+    retry_after = str((error.headers or {}).get("Retry-After") or "").strip()
+    if retry_after.isdigit():
+        wait = int(retry_after) + 1
+    else:
+        wait = 5 * 2 ** (attempt - 1)
+    return min(wait, RATE_LIMIT_MAX_WAIT)
+
+
 def _api_request(method: str, url: str, headers: dict, data: bytes | None = None,
                  content_type: str | None = None) -> dict | bytes:
-    """Make an HTTP request and return parsed JSON (or raw bytes)."""
+    """Make an HTTP request and return parsed JSON (or raw bytes).
+
+    Ein 429 wird abgewartet und wiederholt: die Drossel weist die Anfrage ab,
+    bevor BookStack sie verarbeitet, deshalb ist das auch bei POST unbedenklich.
+    """
     req = Request(url, data=data, method=method)
     for k, v in headers.items():
         req.add_header(k, v)
     if content_type:
         req.add_header("Content-Type", content_type)
 
-    with urlopen(req, timeout=120) as resp:
-        body = resp.read()
-        ct = resp.headers.get("Content-Type", "")
-        if "application/json" in ct:
-            return json.loads(body)
-        return body
+    for attempt in range(1, RATE_LIMIT_ATTEMPTS + 1):
+        try:
+            with urlopen(req, timeout=120) as resp:
+                body = resp.read()
+                ct = resp.headers.get("Content-Type", "")
+                if "application/json" in ct:
+                    return json.loads(body)
+                return body
+        except HTTPError as error:
+            if error.code != 429 or attempt == RATE_LIMIT_ATTEMPTS:
+                raise
+            wait = _rate_limit_wait(error, attempt)
+            print(f"  BookStack drosselt (429), neuer Versuch in {wait} s "
+                  f"({attempt}/{RATE_LIMIT_ATTEMPTS - 1}).", flush=True)
+            time.sleep(wait)
 
 
 def _api_json(method: str, url: str, headers: dict, payload: dict) -> dict:
