@@ -1645,5 +1645,63 @@ class BookTagsTests(unittest.TestCase):
         self.assertEqual(data["book"]["tags"][3:], KB_TAGS)
 
 
+class RateLimitTest(unittest.TestCase):
+    """BookStack drosselt je API-Token; ein 429 darf den Lauf nicht abbrechen."""
+
+    def setUp(self):
+        self.sleeps = []
+        patcher = mock.patch("time.sleep", self.sleeps.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.calls = 0
+
+    def _urlopen(self, *statuses, retry_after=None):
+        """Liefert nacheinander die Status aus `statuses`, danach immer 200."""
+        kopf = {"Retry-After": retry_after} if retry_after else {}
+        offen = list(statuses)
+
+        def fake(req, timeout=None):
+            self.calls += 1
+            if offen:
+                raise HTTPError(req.full_url, offen.pop(0), "x", kopf, io.BytesIO(b"{}"))
+            antwort = mock.MagicMock()
+            antwort.__enter__.return_value = antwort
+            antwort.read.return_value = b'{"ok": true}'
+            antwort.headers = {"Content-Type": "application/json"}
+            return antwort
+
+        return mock.patch.object(pub, "urlopen", fake)
+
+    def _request(self, method="GET"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return pub._api_request(method, "https://wiki.example/api/books", {})
+
+    def test_429_wird_nach_retry_after_wiederholt(self):
+        with self._urlopen(429, 429, retry_after="17"):
+            self.assertEqual(self._request("POST"), {"ok": True})
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(self.sleeps, [18, 18])
+
+    def test_429_ohne_retry_after_wartet_zunehmend(self):
+        with self._urlopen(429, 429, 429):
+            self.assertEqual(self._request(), {"ok": True})
+        self.assertEqual(self.sleeps, [5, 10, 20])
+
+    def test_dauerhafter_429_wird_nach_allen_versuchen_durchgereicht(self):
+        with self._urlopen(*[429] * 50):
+            with self.assertRaises(HTTPError) as ctx:
+                self._request()
+        self.assertEqual(ctx.exception.code, 429)
+        self.assertEqual(self.calls, pub.RATE_LIMIT_ATTEMPTS)
+        self.assertTrue(all(w <= 120 for w in self.sleeps))
+
+    def test_andere_fehler_werden_nicht_wiederholt(self):
+        with self._urlopen(500):
+            with self.assertRaises(HTTPError):
+                self._request()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.sleeps, [])
+
+
 if __name__ == "__main__":
     unittest.main()
