@@ -10,6 +10,8 @@ The --upload mode uses an **upsert strategy**: the book is identified by name.
 If it already exists, pages are updated in-place (preserving IDs, URLs,
 permissions and comments).  New pages are created, obsolete pages deleted.
 If no book exists yet, it is created from scratch.
+Images are recognised by name and page.  A changed image is replaced in place
+and keeps its URL.
 
 Usage:
   python publish_to_bookstack.py --upload                          # Publish with defaults from H1
@@ -1204,10 +1206,41 @@ def get_gallery_images(base_url: str, headers: dict) -> list[dict]:
     return _api_get_all(urljoin(base_url, "/api/image-gallery"), headers)
 
 
+def _read_gallery_image(base_url: str, headers: dict, image_id: int) -> bytes | None:
+    """Inhalt eines Bildes, oder None wenn BookStack ihn nicht liefert.
+
+    Den Endpunkt gibt es ab v25.11. Eine aeltere Version antwortet mit 404,
+    ebenso wenn die Datei auf dem Server fehlt. In beiden Faellen wird ersetzt.
+    """
+    try:
+        return _api_request("GET", urljoin(base_url, f"/api/image-gallery/{image_id}/data"), headers)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+        return None
+
+
+def _replace_gallery_image(base_url: str, headers: dict, image_id: int,
+                           name: str, file_bytes: bytes, mime: str) -> None:
+    """Ersetzt die Datei eines Bildes.
+
+    Als POST mit ``_method=PUT``: PHP liest Dateien aus einem echten PUT nicht.
+    """
+    body, ct = _build_multipart(
+        {"_method": "PUT", "name": name},
+        {"image": (name, file_bytes, mime)},
+    )
+    _api_request("POST", urljoin(base_url, f"/api/image-gallery/{image_id}"), headers,
+                 data=body, content_type=ct)
+
+
 def upsert_gallery_image(base_url: str, headers: dict, page_id: int,
                          name: str, file_bytes: bytes, mime: str,
                          existing_images: list[dict]) -> str:
     """Upload an image to a page's gallery, or reuse the one already there.
+
+    Ein vorhandenes Bild mit anderem Inhalt wird ersetzt und behaelt seine Adresse.
 
     Wiedererkennung ueber Name **und** Zielseite: Ohne sie legt jeder Publish-Lauf
     eine weitere Kopie an, weil BookStack den Dateinamen beim Upload eindeutig
@@ -1218,6 +1251,12 @@ def upsert_gallery_image(base_url: str, headers: dict, page_id: int,
     """
     for img in existing_images:
         if img.get("name") == name and img.get("uploaded_to") == page_id:
+            # Je Lauf nur einmal vergleichen, auch wenn die Seite das Bild mehrfach zeigt.
+            if not img.get("geprueft"):
+                if _read_gallery_image(base_url, headers, img["id"]) != file_bytes:
+                    _replace_gallery_image(base_url, headers, img["id"], name, file_bytes, mime)
+                    print(f"  Bild ersetzt: {name}")
+                img["geprueft"] = True
             return img["url"]
 
     url = urljoin(base_url, "/api/image-gallery")
@@ -1228,7 +1267,7 @@ def upsert_gallery_image(base_url: str, headers: dict, page_id: int,
     antwort = _api_request("POST", url, headers, data=body, content_type=ct)
     # Damit ein zweites Bild derselben Seite im selben Lauf nicht erneut hochlaedt.
     existing_images.append({
-        "name": name, "uploaded_to": page_id, "url": antwort["url"],
+        "name": name, "uploaded_to": page_id, "url": antwort["url"], "geprueft": True,
     })
     return antwort["url"]
 

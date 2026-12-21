@@ -374,9 +374,17 @@ class UpsertGalleryImageTests(unittest.TestCase):
 
     def setUp(self):
         self.aufrufe: list[dict] = []
+        # Antwort auf GET /api/image-gallery/{id}/data: Bytes oder HTTP-Status.
+        self.gespeichert: bytes | int = PNG_1PX
 
         def _fake_api_request(method, url, headers, data=None, content_type=None):
-            self.aufrufe.append({"method": method, "url": url})
+            self.aufrufe.append({"method": method, "url": url, "data": data})
+            if url.endswith("/data"):
+                if isinstance(self.gespeichert, int):
+                    fehler = HTTPError(url, self.gespeichert, "Error", None, io.BytesIO(b""))
+                    self.addCleanup(fehler.close)
+                    raise fehler
+                return self.gespeichert
             return {"id": 99, "name": "suche.png", "url": "/uploads/images/suche.png"}
 
         patcher = mock.patch.object(pub, "_api_request", _fake_api_request)
@@ -391,12 +399,50 @@ class UpsertGalleryImageTests(unittest.TestCase):
         self.assertEqual(len(self.aufrufe), 1)
         self.assertEqual(self.aufrufe[0]["method"], "POST")
 
-    def test_reuses_existing_image_on_same_page(self):
-        vorhandene = [{"name": "suche.png", "uploaded_to": 7, "url": "/uploads/alt.png"}]
-        url = pub.upsert_gallery_image("https://bs", {}, 7, "suche.png", PNG_1PX,
-                                       "image/png", vorhandene)
-        self.assertEqual(url, "/uploads/alt.png")
-        self.assertEqual(self.aufrufe, [], "es darf kein Upload stattfinden")
+    def _vorhandenes(self, vorhandene=None):
+        """Veröffentlicht PNG_1PX über das vorhandene Bild 5 und liefert die Adresse."""
+        if vorhandene is None:
+            vorhandene = [{"id": 5, "name": "suche.png", "uploaded_to": 7, "url": "/uploads/alt.png"}]
+        return pub.upsert_gallery_image("https://bs", {}, 7, "suche.png", PNG_1PX,
+                                        "image/png", vorhandene)
+
+    def _ersetzungen(self):
+        return [a for a in self.aufrufe if a["method"] != "GET"]
+
+    def test_unchanged_image_is_not_written(self):
+        self.assertEqual(self._vorhandenes(), "/uploads/alt.png")
+        self.assertEqual([(a["method"], a["url"]) for a in self.aufrufe],
+                         [("GET", "https://bs/api/image-gallery/5/data")])
+
+    def test_changed_image_is_replaced(self):
+        self.gespeichert = b"alt"
+        self.assertEqual(self._vorhandenes(), "/uploads/alt.png", "die Adresse bleibt gleich")
+        ersetzt = self._ersetzungen()
+        self.assertEqual([(a["method"], a["url"]) for a in ersetzt],
+                         [("POST", "https://bs/api/image-gallery/5")])
+        # PHP liest Dateien nur aus einem POST, deshalb steht die Methode im Formular.
+        self.assertIn(b'name="_method"\r\n\r\nPUT\r\n', ersetzt[0]["data"])
+        self.assertIn(b'name="name"\r\n\r\nsuche.png\r\n', ersetzt[0]["data"])
+        self.assertIn(PNG_1PX, ersetzt[0]["data"])
+
+    def test_image_is_replaced_when_data_is_not_available(self):
+        # BookStack vor v25.11 kennt den Endpunkt nicht.
+        self.gespeichert = 404
+        self.assertEqual(self._vorhandenes(), "/uploads/alt.png")
+        self.assertEqual(len(self._ersetzungen()), 1)
+
+    def test_other_errors_while_reading_stop_the_run(self):
+        self.gespeichert = 403
+        with self.assertRaises(HTTPError):
+            self._vorhandenes()
+        self.assertEqual(self._ersetzungen(), [])
+
+    def test_same_image_is_compared_once_per_run(self):
+        self.gespeichert = b"alt"
+        vorhandene = [{"id": 5, "name": "suche.png", "uploaded_to": 7, "url": "/uploads/alt.png"}]
+        for _ in range(2):
+            self.assertEqual(self._vorhandenes(vorhandene), "/uploads/alt.png")
+        self.assertEqual(len(self.aufrufe), 2, "ein Vergleich und ein Ersetzen, danach nichts mehr")
 
     def test_same_name_on_other_page_is_uploaded_separately(self):
         # uploaded_to gehoert zur Identitaet: dasselbe Bild auf einer anderen
@@ -568,6 +614,10 @@ class FakeBookStack:
 
         if (method, teile.path) in self.fehler:
             raise self._http_fehler(url, self.fehler[(method, teile.path)], "Error")
+
+        for bild in self.gallery:
+            if (method, teile.path) == ("GET", f"/api/image-gallery/{bild.get('id')}/data"):
+                return bild["data"]
 
         # Numerische ID im letzten Pfadsegment durch {id} ersetzen: "/api/books/977" -> Route.
         segmente = teile.path.split("/")
@@ -1038,10 +1088,11 @@ class PublishSinglePageSecondPassTests(EinzelseitenApiTestMixin, unittest.TestCa
     def test_existing_gallery_image_is_reused(self):
         fake = self._fake(
             books=[self.BUCH], pages=[self.SEITE_A],
-            gallery=[{"name": "bild.png", "uploaded_to": 12, "url": "/uploads/alt.png"}])
+            gallery=[{"id": 5, "name": "bild.png", "uploaded_to": 12, "url": "/uploads/alt.png",
+                      "data": PNG_1PX}])
         self._veroeffentliche(self._quelle("# Seite A\n\n![B](bild.png)\n",
                                            {"bild.png": PNG_1PX}))
-        self.assertEqual([a for a in fake.schreibende() if a["path"] == "/api/image-gallery"], [])
+        self.assertEqual([a for a in fake.schreibende() if a["path"].startswith("/api/image-gallery")], [])
         self.assertIn("![B](/uploads/alt.png)", self._zweiter_put(fake, seite=12))
 
     def test_linked_file_becomes_attachment(self):
