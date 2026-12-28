@@ -1746,12 +1746,72 @@ class RateLimitTest(unittest.TestCase):
         self.assertEqual(self.calls, pub.RATE_LIMIT_ATTEMPTS)
         self.assertTrue(all(w <= 120 for w in self.sleeps))
 
-    def test_andere_fehler_werden_nicht_wiederholt(self):
-        with self._urlopen(500):
-            with self.assertRaises(HTTPError):
-                self._request()
-        self.assertEqual(self.calls, 1)
+    def test_voruebergehende_serverfehler_werden_bei_get_und_put_wiederholt(self):
+        for method in ("GET", "PUT"):
+            for status in (500, 502, 503, 504):
+                with self.subTest(method=method, status=status):
+                    self.calls, self.sleeps[:] = 0, []
+                    with self._urlopen(status, status):
+                        self.assertEqual(self._request(method), {"ok": True})
+                    self.assertEqual(self.calls, 3)
+                    self.assertEqual(self.sleeps, [5, 10])
+
+    def test_serverfehler_bei_post_und_delete_werden_nicht_wiederholt(self):
+        # Der Server kann die Anfrage schon ausgefuehrt haben: ein zweiter POST legte die Seite doppelt an.
+        for method in ("POST", "DELETE"):
+            with self.subTest(method=method):
+                self.calls = 0
+                with self._urlopen(503):
+                    with self.assertRaises(HTTPError):
+                        self._request(method)
+                self.assertEqual(self.calls, 1)
         self.assertEqual(self.sleeps, [])
+
+    def test_dauerhafter_serverfehler_wird_nach_wenigen_versuchen_durchgereicht(self):
+        with self._urlopen(*[503] * 50):
+            with self.assertRaises(HTTPError) as ctx:
+                self._request("PUT")
+        self.assertEqual(ctx.exception.code, 503)
+        self.assertEqual(self.calls, pub.SERVER_ERROR_ATTEMPTS)
+
+    def test_drossel_und_serverfehler_zaehlen_getrennt(self):
+        with self._urlopen(429, 429, 429, 503, 503, 503):
+            self.assertEqual(self._request(), {"ok": True})
+        self.assertEqual(self.sleeps, [5, 10, 20, 5, 10, 20])
+
+    def test_503_nennt_die_wartezeit_selbst(self):
+        with self._urlopen(503, retry_after="17"):
+            self.assertEqual(self._request(), {"ok": True})
+        self.assertEqual(self.sleeps, [18])
+
+    def test_andere_fehler_werden_nicht_wiederholt(self):
+        for status in (400, 401, 403, 404, 422, 501):
+            with self.subTest(status=status):
+                self.calls = 0
+                with self._urlopen(status):
+                    with self.assertRaises(HTTPError):
+                        self._request()
+                self.assertEqual(self.calls, 1)
+        self.assertEqual(self.sleeps, [])
+
+
+class AntwortOhneJsonTest(unittest.TestCase):
+    """Eine HTML-Seite statt der Liste (Wartung, vorgeschalteter Schutz) braucht eine klare Meldung."""
+
+    def test_liste_ohne_json_nennt_adresse_und_anfang_der_antwort(self):
+        with mock.patch.object(pub, "_api_request", lambda *a, **k: b"<!DOCTYPE html>\n<title>Wartung</title>" + b"x" * 500):
+            with self.assertRaises(pub.UnerwarteteAntwort) as ctx:
+                pub._api_get_all("https://wiki.example/api/books", {"Authorization": "Token GEHEIM"})
+        meldung = str(ctx.exception)
+        self.assertIn("https://wiki.example/api/books", meldung)
+        self.assertIn("<!DOCTYPE html>", meldung)
+        self.assertNotIn("GEHEIM", meldung)
+        self.assertLess(len(meldung), 300)
+
+    def test_json_ohne_objekt_wird_ebenso_abgelehnt(self):
+        with mock.patch.object(pub, "_api_request", lambda *a, **k: ["x"]):
+            with self.assertRaises(pub.UnerwarteteAntwort):
+                pub._api_get_all("https://wiki.example/api/books", {})
 
 
 if __name__ == "__main__":
