@@ -515,9 +515,19 @@ def _api_headers(token_id: str, token_secret: str, user_agent: str) -> dict:
 RATE_LIMIT_ATTEMPTS = 8
 RATE_LIMIT_MAX_WAIT = 120
 
+# Voruebergehende Stoerungen des Servers oder eines vorgeschalteten Dienstes. Bei GET und PUT fuehrt eine Wiederholung
+# zum selben Ergebnis; ein POST koennte trotz Fehler schon gewirkt haben und legte die Seite dann doppelt an.
+SERVER_ERROR_CODES = (500, 502, 503, 504)
+SERVER_ERROR_METHODS = ("GET", "PUT")
+SERVER_ERROR_ATTEMPTS = 4
+
+
+class UnerwarteteAntwort(Exception):
+    """BookStack antwortet mit 2xx, aber nicht mit dem erwarteten JSON (z. B. Wartungsseite)."""
+
 
 def _rate_limit_wait(error: HTTPError, attempt: int) -> int:
-    """Wartezeit in Sekunden nach einem 429: Retry-After, sonst zunehmend."""
+    """Wartezeit in Sekunden vor einer Wiederholung: Retry-After, sonst zunehmend."""
     retry_after = str((error.headers or {}).get("Retry-After") or "").strip()
     if retry_after.isdigit():
         wait = int(retry_after) + 1
@@ -532,6 +542,7 @@ def _api_request(method: str, url: str, headers: dict, data: bytes | None = None
 
     Ein 429 wird abgewartet und wiederholt: die Drossel weist die Anfrage ab,
     bevor BookStack sie verarbeitet, deshalb ist das auch bei POST unbedenklich.
+    Voruebergehende Serverfehler (5xx) werden nur bei GET und PUT und seltener wiederholt.
     """
     req = Request(url, data=data, method=method)
     for k, v in headers.items():
@@ -539,7 +550,8 @@ def _api_request(method: str, url: str, headers: dict, data: bytes | None = None
     if content_type:
         req.add_header("Content-Type", content_type)
 
-    for attempt in range(1, RATE_LIMIT_ATTEMPTS + 1):
+    gedrosselt = gestoert = 0
+    while True:
         try:
             with urlopen(req, timeout=120) as resp:
                 body = resp.read()
@@ -548,11 +560,18 @@ def _api_request(method: str, url: str, headers: dict, data: bytes | None = None
                     return json.loads(body)
                 return body
         except HTTPError as error:
-            if error.code != 429 or attempt == RATE_LIMIT_ATTEMPTS:
+            if error.code == 429:
+                gedrosselt += 1
+                versuch, grenze, grund = gedrosselt, RATE_LIMIT_ATTEMPTS, "BookStack drosselt (429)"
+            elif error.code in SERVER_ERROR_CODES and method in SERVER_ERROR_METHODS:
+                gestoert += 1
+                versuch, grenze, grund = gestoert, SERVER_ERROR_ATTEMPTS, f"BookStack ist gestoert ({error.code})"
+            else:
                 raise
-            wait = _rate_limit_wait(error, attempt)
-            print(f"  BookStack drosselt (429), neuer Versuch in {wait} s "
-                  f"({attempt}/{RATE_LIMIT_ATTEMPTS - 1}).", flush=True)
+            if versuch == grenze:
+                raise
+            wait = _rate_limit_wait(error, versuch)
+            print(f"  {grund}, neuer Versuch in {wait} s ({versuch}/{grenze - 1}).", flush=True)
             time.sleep(wait)
 
 
@@ -599,6 +618,10 @@ def _api_get_all(url: str, headers: dict) -> list[dict]:
         sep = "&" if "?" in url else "?"
         page_url = f"{url}{sep}count={count}&offset={offset}"
         result = _api_request("GET", page_url, headers)
+        if not isinstance(result, dict):
+            anfang = result[:80].decode("utf-8", "replace") if isinstance(result, bytes) else str(result)[:80]
+            raise UnerwarteteAntwort(f"BookStack liefert fuer {url} keine Liste im JSON-Format. "
+                                     f"Die Antwort beginnt mit: {anfang!r}")
         data = result.get("data", [])
         items.extend(data)
         total = result.get("total", len(items))
@@ -1839,7 +1862,7 @@ def _main_einzelseite(args: argparse.Namespace, readme_path: Path) -> None:
         if body:
             print(body, file=sys.stderr)
         sys.exit(1)
-    except (ValueError, LookupError) as e:
+    except (ValueError, LookupError, UnerwarteteAntwort) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -2083,6 +2106,9 @@ def main():
             print(f"Error: {e.code} {e.reason}", file=sys.stderr)
             if body:
                 print(body, file=sys.stderr)
+            sys.exit(1)
+        except UnerwarteteAntwort as e:
+            print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
     print("Done.")
